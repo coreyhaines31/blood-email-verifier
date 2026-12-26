@@ -1,0 +1,20 @@
+/// The bundled disposable-domain list (see `data/README.md`). A domain counts as disposable
+/// when it or one of its parent domains is on the list, so `x.mailinator.com` matches
+/// `mailinator.com`. Top-level domains alone never match.
+namespace email_verifier.disposable
+
+/// The list entry that `domain` matches, or `.None`. `domain` must be lowercase.
+pub fn match_of(domain: str) -> Option<str> {
+    loop (from: u64 = 0) {
+        let candidate = domain[from..].clone()
+        if !candidate.contains(".") { return .None }
+        if LIST.contains("\n${candidate}\n") { return .Some(candidate) }
+        let dot = candidate.find(".") ?? 0
+        continue(from + dot + 1)
+    }
+}
+
+/// How many domains the bundled list has.
+pub fn count() -> u64 {
+    LIST.count("\n") - 1
+}

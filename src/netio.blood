@@ -1,0 +1,269 @@
+/// Socket helpers shared by the DNS and SMTP clients: connect and read with time limits, and
+/// describe socket errors in words.
+namespace email_verifier.netio
+
+/// Opens a TCP connection to `addr`, giving up after `timeout_ms`.
+pub fn connect(addr: std.sys.SocketAddr, timeout_ms: u64) -> std.os.Fd needs { std.sys.Net } fails { std.sys.IoError } {
+    let ms = timeout_ms.to_i64()
+    std.sys.Net.connect(addr, .Some(std.os.Timespec { sec: ms / 1000, nsec: (ms % 1000) * 1000000 }))?
+}
+
+/// Whether `fd` has bytes to read (or has reached its end) within `timeout_ms`.
+pub fn wait_readable(fd: view std.os.Fd, timeout_ms: u64) -> bool needs { std.sys.Poll } fails { std.sys.IoError } {
+    wait_ready(fd.borrow(), false, timeout_ms)?
+}
+
+/// Whether `fd` is readable, or also writable when `write` is set, within `timeout_ms`.
+priv fn wait_ready(fd: std.os.BorrowedFd, write: bool, timeout_ms: u64) -> bool needs { std.sys.Poll } fails { std.sys.IoError } {
+    let p = std.sys.Poll.open()?
+    defer std.sys.Poll.close(mut p) ?? ()
+    let want = if write { std.sys.Interest.of(.Readable).with(.Writable) } else { std.sys.Interest.of(.Readable) }
+    std.sys.Poll.register_fd(mut p, fd, std.sys.Token { raw: 1 }, want)?
+    let events: Vec<std.sys.PollEvent> = []
+    std.sys.Poll.wait(mut p, mut events, .Some(timeout_ms * 1000000))? > 0
+}
+
+/// A TCP connection that starts in the clear and can switch to TLS 1.3 in place, as SMTP's
+/// STARTTLS does (RFC 3207). It owns its socket; end it with `Conn.close`.
+pub struct Conn {
+    priv chan: Channel,
+}
+
+priv enum Channel {
+    Clear { fd: std.os.Fd }
+    Tls { stream: tls.io.Stream }
+    /// A failed handshake already closed the socket.
+    Gone
+}
+
+/// Why a connection step failed, in words.
+@derive(Show)
+pub enum ConnError {
+    Timeout
+    Closed
+    Failed { detail: str }
+}
+
+pub fn Conn.clear(move fd: std.os.Fd) -> Conn {
+    Conn { chan: .Clear(fd) }
+}
+
+/// Sends all of `bytes`.
+pub fn Conn.send(mut c: Conn, bytes: [u8], timeout_ms: u64) needs { std.sys.Net, std.sys.Poll } fails { ConnError } {
+    let chan = move c.chan
+    match chan {
+        .Clear(fd) => {
+            let res = try std.sys.Net.send(fd, bytes)
+            c.chan = .Clear(fd)
+            if res is .Err(e) { fail .Failed { detail: describe(e) } }
+        },
+        .Tls(stream) => {
+            let res = try tls_send(mut stream, bytes, timeout_ms)
+            c.chan = .Tls(stream)
+            if res is .Err(e) { fail e }
+        },
+        .Gone => {
+            c.chan = .Gone
+            fail .Closed
+        },
+    }
+}
+
+/// Appends what arrives within `timeout_ms` to `into` and returns how many bytes that was,
+/// 0 when the peer closed the connection.
+pub fn Conn.recv(mut c: Conn, mut into: std.bytes.Bytes, timeout_ms: u64) -> u64 needs { std.sys.Net, std.sys.Poll } fails { ConnError } {
+    let chan = move c.chan
+    match chan {
+        .Clear(fd) => {
+            let res = try clear_recv(fd, mut into, timeout_ms)
+            c.chan = .Clear(fd)
+            match res { .Ok(n) => n, .Err(e) => fail e }
+        },
+        .Tls(stream) => {
+            let res = try tls_recv(mut stream, mut into, timeout_ms)
+            c.chan = .Tls(stream)
+            match res { .Ok(n) => n, .Err(e) => fail e }
+        },
+        .Gone => {
+            c.chan = .Gone
+            0
+        },
+    }
+}
+
+/// Runs a TLS 1.3 client handshake on the clear connection, checking the server's certificate
+/// against `roots` for `host`. On failure the socket is closed and every later step fails.
+pub fn Conn.start_tls_client(mut c: Conn, host: str, roots: tls.TrustStore, timeout_ms: u64) needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random } fails { ConnError } {
+    let name = tls.ServerName.parse(host) catch {
+        tls.BadServerName { .. } => fail .Failed { detail: "$host isn't a name TLS can check" },
+    }
+    let seed = random_seed()?
+    let fd = take_clear(mut c)?
+    let cfg = tls.ClientConfig { server_name: name, roots: roots.clone() }
+    let hs = tls.io.Handshake.client_manual(move cfg, move fd, seed, std.sys.Clock.wall())
+    drive(mut c, move hs, timeout_ms)?
+}
+
+pub fn Conn.close(move c: Conn) needs { std.sys.Net } {
+    let Conn { chan } = move c
+    close_channel(move chan)
+}
+
+priv fn close_channel(move chan: Channel) needs { std.sys.Net } {
+    match move chan {
+        .Clear(fd) => std.sys.Net.close_quiet(move fd),
+        .Tls(stream) => {
+            // Best effort: say close_notify, then close whether or not it went out.
+            match stream.shutdown_write() {
+                .Pending { closing } => closing.close(),
+                .Done | .Failed { .. } => (),
+            }
+        },
+        .Gone => (),
+    }
+}
+
+/// Takes the clear socket out of `c` for a handshake, switched to non-blocking mode.
+priv fn take_clear(mut c: Conn) -> std.os.Fd needs { std.sys.Net } fails { ConnError } {
+    let chan = move c.chan
+    match move chan {
+        .Clear(fd) => {
+            c.chan = .Gone
+            let nb = try std.sys.Net.set_nonblocking(fd, true)
+            if nb is .Err(e) {
+                std.sys.Net.close_quiet(move fd)
+                fail .Failed { detail: describe(e) }
+            }
+            fd
+        },
+        other => {
+            c.chan = move other
+            fail .Failed { detail: "the connection isn't in the clear" }
+        },
+    }
+}
+
+/// Drives `first` to an open stream within `timeout_ms` and puts it in `c`.
+priv fn drive(mut c: Conn, move first: tls.io.Handshake, timeout_ms: u64) needs { std.sys.Net, std.sys.Poll, std.sys.Clock } fails { ConnError } {
+    let deadline = std.sys.Clock.now() + timeout_ms * 1000000
+    loop (hs: tls.io.Handshake = first) {
+        let now = std.sys.Clock.now()
+        if now >= deadline {
+            hs.close()
+            fail .Timeout
+        }
+        let step = hs.advance() catch { e => fail .Failed { detail: describe_tls(e) } }
+        match move step {
+            .Open(stream) => {
+                let old = move c.chan
+                close_channel(move old)
+                c.chan = .Tls(stream)
+                break
+            },
+            .Waiting(next) => {
+                let left_ms = (deadline - now) / 1000000 + 1
+                let ready = try wait_ready(next.borrow_fd(), next.wants_write(), left_ms)
+                if ready is .Err(e) {
+                    next.close()
+                    fail .Failed { detail: describe(e) }
+                }
+                continue(next)
+            },
+        }
+    }
+}
+
+priv fn clear_recv(fd: view std.os.Fd, mut into: std.bytes.Bytes, timeout_ms: u64) -> u64 needs { std.sys.Net, std.sys.Poll } fails { ConnError } {
+    let ready = wait_readable(fd, timeout_ms) catch { e => fail .Failed { detail: describe(e) } }
+    if !ready { fail .Timeout }
+    std.sys.Net.recv_upto(fd, mut into, 4096) catch { e => fail .Failed { detail: describe(e) } }
+}
+
+priv fn tls_send(mut stream: tls.io.Stream, bytes: [u8], timeout_ms: u64) needs { std.sys.Net, std.sys.Poll } fails { ConnError } {
+    let at: u64 = 0
+    while at < bytes.len() || stream.wants_write() {
+        if at < bytes.len() {
+            let current = move stream
+            let (next, flow) = current.write(bytes[at..])
+            stream = next
+            match flow {
+                .Moved(n) => at += n,
+                .Blocked => (),
+                .Ended => fail .Closed,
+                .Failed(e) => fail .Failed { detail: describe_tls(e) },
+            }
+        } else if stream.flush() is tls.io.Flush.Failed { error } {
+            fail .Failed { detail: describe_tls(error) }
+        }
+        if stream.wants_write() || at < bytes.len() {
+            let ready = wait_ready(stream.borrow_fd(), true, timeout_ms) catch { e => fail .Failed { detail: describe(e) } }
+            if !ready { fail .Timeout }
+        }
+    }
+}
+
+priv fn tls_recv(mut stream: tls.io.Stream, mut into: std.bytes.Bytes, timeout_ms: u64) -> u64 needs { std.sys.Net, std.sys.Poll } fails { ConnError } {
+    while true {
+        let before = into.len()
+        let current = move stream
+        let (next, flow) = current.read(mut into)
+        stream = next
+        match flow {
+            .Moved { .. } => return into.len() - before,
+            .Ended => return 0,
+            .Failed(e) => {
+                if e is tls.Error.Truncated { .. } { return 0 }
+                fail .Failed { detail: describe_tls(e) }
+            },
+            .Blocked => {
+                let ready = wait_ready(stream.borrow_fd(), stream.wants_write(), timeout_ms) catch { e => fail .Failed { detail: describe(e) } }
+                if !ready { fail .Timeout }
+            },
+        }
+    }
+    0
+}
+
+priv fn random_seed() -> [u8; 32] needs { std.sys.Random } fails { ConnError } {
+    let bytes = std.sys.Random.bytes(32) catch { std.os.Errno { .. } => fail .Failed { detail: "no random bytes for TLS" } }
+    let seed: [u8; 32] = [0; 32]
+    for i in 0..32 { seed[i] = bytes[i] }
+    seed
+}
+
+/// A TLS failure in words, such as "certificate not trusted (UnknownIssuer)".
+pub fn describe_tls(e: tls.Error) -> str {
+    match e {
+        .Cert { fault, .. } => "certificate not trusted (${std.text.show(fault)})",
+        .Alert { code, .. } => "the server sent TLS alert $code",
+        .Protocol { rule, .. } => "TLS protocol error (${std.text.show(rule)})",
+        .Truncated { .. } => "the server closed the connection during TLS",
+        .Io { fault } => describe(fault),
+    }
+}
+
+/// A socket error in words, such as "connection refused".
+pub fn describe(e: std.sys.IoError) -> str {
+    match e.kind {
+        .TimedOut => "timed out",
+        .BrokenPipe => "connection closed by the server",
+        .UnexpectedEof => "connection closed by the server",
+        .Denied => "permission denied",
+        .Other { code } => {
+            if code == std.os.ECONNREFUSED {
+                "connection refused"
+            } else if code == std.os.ETIMEDOUT {
+                "timed out"
+            } else if code == std.os.ECONNRESET {
+                "connection reset by the server"
+            } else if code == std.os.ENETUNREACH {
+                "network unreachable"
+            } else if code == std.os.EHOSTUNREACH {
+                "host unreachable"
+            } else {
+                "socket error (errno $code)"
+            }
+        },
+        k => "socket error (${std.text.show(k)})",
+    }
+}

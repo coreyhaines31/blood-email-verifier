@@ -1,0 +1,135 @@
+namespace email_verifier.resolver
+
+priv fn opts(port: u16) -> Options {
+    Options { server: std.sys.SocketAddr.localhost(port), timeout_ms: 2000, attempts: 1 }
+}
+
+/// Routes `domain` against a fake nameserver serving `zone`.
+priv fn route_with(zone: email_verifier.testkit.Zone, domain: str, timeout_ms: u64) -> Result<MailRoute, Failure> needs { std.sys.Net, std.sys.Poll, std.sys.Random, std.tasks.Tasks } fails { std.sys.IoError } {
+    let (raw, port) = email_verifier.testkit.udp_bind_local()?
+    scope {
+        let server = fork { email_verifier.testkit.serve_dns_udp(raw, zone) }
+        let o = Options { server: std.sys.SocketAddr.localhost(port), timeout_ms, attempts: 2 }
+        let r = try route(o, domain)
+        email_verifier.testkit.stop_dns(port) ?? ()
+        let _ = std.tasks.Task.join_ok(move server)
+        r
+    }
+}
+
+priv fn hosts_of(r: view Result<MailRoute, Failure>) -> Vec<str> {
+    let out: Vec<str> = []
+    if r is .Ok(.Mx { records }) {
+        for m in records.view_of() { out.push("${m.preference} ${m.host}") }
+    }
+    out
+}
+
+test "reads the first IPv4 nameserver from resolv.conf" {
+    let conf = "# generated\nsearch corp.example\nnameserver fe80::1\nnameserver   10.0.0.53\nnameserver 10.0.0.54\n"
+    let got = nameserver_of(conf)
+    assert got is .Some(addr) && addr.text() == "10.0.0.53:53"
+    assert nameserver_of("search x\n") is .None
+}
+
+test "MX records come back lowest preference first, ties in server order" {
+    provide { std.sys.Host, std.tasks.Tasks = std.tasks.PoolTasks } {
+        let zone = email_verifier.testkit.Zone {
+            records: [
+                email_verifier.testkit.mx("example.test", 20, "b.example.test"),
+                email_verifier.testkit.mx("example.test", 10, "a.example.test"),
+                email_verifier.testkit.mx("example.test", 20, "c.example.test"),
+            ],
+        }
+        let r = route_with(zone, "example.test", 2000)?
+        assert hosts_of(r) == ["10 a.example.test", "20 b.example.test", "20 c.example.test"]
+    }
+}
+
+test "NXDOMAIN means the domain doesn't exist" {
+    provide { std.sys.Host, std.tasks.Tasks = std.tasks.PoolTasks } {
+        let zone = email_verifier.testkit.Zone { nxdomain: ["nope.test"] }
+        assert route_with(zone, "nope.test", 2000)? is .Ok(.NoDomain)
+    }
+}
+
+test "a null MX means the domain takes no mail" {
+    provide { std.sys.Host, std.tasks.Tasks = std.tasks.PoolTasks } {
+        let zone = email_verifier.testkit.Zone { records: [email_verifier.testkit.mx("nomail.test", 0, "")] }
+        assert route_with(zone, "nomail.test", 2000)? is .Ok(.NullMx)
+    }
+}
+
+test "no MX but an address makes the domain its own mail server" {
+    provide { std.sys.Host, std.tasks.Tasks = std.tasks.PoolTasks } {
+        let zone = email_verifier.testkit.Zone { records: [email_verifier.testkit.aaaa("bare.test", "2001:db8::25")] }
+        assert route_with(zone, "bare.test", 2000)? is .Ok(.Implicit)
+    }
+}
+
+test "no MX and no address means no mail hosts" {
+    provide { std.sys.Host, std.tasks.Tasks = std.tasks.PoolTasks } {
+        let zone = email_verifier.testkit.Zone {}
+        assert route_with(zone, "empty.test", 2000)? is .Ok(.NoMailHosts)
+    }
+}
+
+test "SERVFAIL is a lookup failure, not a missing domain" {
+    provide { std.sys.Host, std.tasks.Tasks = std.tasks.PoolTasks } {
+        let zone = email_verifier.testkit.Zone { servfail: ["broken.test"] }
+        assert route_with(zone, "broken.test", 2000)? is .Err(.ServerFailure { rcode: 2 })
+    }
+}
+
+test "a silent nameserver times out after every attempt" {
+    provide { std.sys.Host, std.tasks.Tasks = std.tasks.PoolTasks } {
+        let zone = email_verifier.testkit.Zone { silent: ["slow.test"] }
+        let started = std.perf.now_ns()
+        assert route_with(zone, "slow.test", 150)? is .Err(.Timeout)
+        // Two attempts of 150 ms each.
+        assert std.perf.now_ns() - started >= 300000000
+    }
+}
+
+test "a truncated UDP answer is asked again over TCP" {
+    provide { std.sys.Host, std.tasks.Tasks = std.tasks.PoolTasks } {
+        let zone = email_verifier.testkit.Zone {
+            records: [email_verifier.testkit.mx("big.test", 5, "mx.big.test")],
+            truncate: ["big.test"],
+        }
+        let (udp, port) = email_verifier.testkit.udp_bind_local()?
+        let (tcp, _) = email_verifier.testkit.tcp_listen_local(port)?
+        let (r, tcp_served) = scope {
+            let u = fork { email_verifier.testkit.serve_dns_udp(udp, zone) }
+            let t = fork { email_verifier.testkit.serve_dns_tcp_once(tcp, zone) }
+            let r = try route(opts(port), "big.test")
+            email_verifier.testkit.stop_dns(port) ?? ()
+            let _ = std.tasks.Task.join_ok(move u)
+            (r, std.tasks.Task.join_ok(move t))
+        }
+        assert tcp_served
+        assert hosts_of(r) == ["5 mx.big.test"]
+    }
+}
+
+test "addresses lists IPv4 before IPv6" {
+    provide { std.sys.Host, std.tasks.Tasks = std.tasks.PoolTasks } {
+        let zone = email_verifier.testkit.Zone {
+            records: [
+                email_verifier.testkit.aaaa("mx.example.test", "2001:db8::1"),
+                email_verifier.testkit.a("mx.example.test", "127.0.0.1"),
+            ],
+        }
+        let (raw, port) = email_verifier.testkit.udp_bind_local()?
+        let got = scope {
+            let server = fork { email_verifier.testkit.serve_dns_udp(raw, zone) }
+            let r = addresses(opts(port), "mx.example.test") ?? []
+            email_verifier.testkit.stop_dns(port) ?? ()
+            let _ = std.tasks.Task.join_ok(move server)
+            r
+        }
+        assert got.len() == 2
+        assert got[0].text() == "127.0.0.1"
+        assert got[1].text() == "2001:db8::1"
+    }
+}

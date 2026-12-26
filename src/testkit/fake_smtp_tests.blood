@@ -1,0 +1,170 @@
+/// A scripted fake SMTP server for tests. It serves one connection from a loopback listener
+/// and returns every command line it received, so tests can check what the probe said. It can
+/// offer STARTTLS and switch to TLS 1.3 with the test certificate for mx.example.test.
+namespace email_verifier.testkit
+
+/// The reply to RCPT TO for one address (lowercase, without angle brackets).
+pub struct RcptRule {
+    pub address: str,
+    pub reply: str,
+}
+
+/// How the fake server behaves. Replies are raw text without the final CRLF; put "\r\n"
+/// between the lines of a multi-line reply.
+pub struct SmtpScript {
+    pub greeting: str = "220 fake.test ESMTP ready",
+    pub ehlo: str = "250-fake.test hello\r\n250-SIZE 10240000\r\n250 8BITMIME",
+    pub helo: str = "250 fake.test",
+    pub mail: str = "250 2.1.0 Sender OK",
+    pub rcpt: Vec<RcptRule> = [],
+    pub rcpt_default: str = "550 5.1.1 No such user here",
+    /// The reply to STARTTLS. A reply starting with 220 starts a TLS handshake. Offer the
+    /// extension by listing it in `ehlo`.
+    pub starttls: str = "502 5.5.1 STARTTLS not supported",
+    /// The reply to EHLO once the session is encrypted.
+    pub ehlo_tls: str = "250-fake.test hello again\r\n250 8BITMIME",
+    /// Accept the connection but never say anything.
+    pub silent: bool = false,
+}
+
+/// An EHLO reply that offers STARTTLS.
+pub const EHLO_STARTTLS: str = "250-fake.test hello\r\n250-SIZE 10240000\r\n250-STARTTLS\r\n250 8BITMIME"
+
+/// What `serve_smtp_once` records when its TLS handshake finished, and when it failed.
+pub const SEEN_TLS: str = "(tls established)"
+pub const SEEN_TLS_FAILED: str = "(tls failed)"
+
+/// The CAs that trust the fake server's certificate.
+pub fn test_roots() -> tls.TrustStore {
+    let roots = tls.TrustStore.new()
+    let der = std.text.from_hex(TEST_ROOT_DER) ?? []
+    roots.insert_der(der.view_of()) ?? ()
+    roots
+}
+
+priv fn test_tls_server() -> tls.TlsServer fails { tls.ServerConfigError } {
+    let raw = std.text.from_hex(TEST_LEAF_KEY) ?? []
+    let key = tls.ServerKey.ed25519(tls.array32(raw.view_of()))
+    tls.TlsServer.from_config(tls.ServerConfig {
+        identities: [tls.ServerIdentity { chain: [std.text.from_hex(TEST_LEAF_DER) ?? []], key, names: [TEST_TLS_HOST] }],
+        fallback: .Some(0),
+    })?
+}
+
+pub fn rule(address: str, reply: str) -> RcptRule {
+    RcptRule { address: address.clone(), reply: reply.clone() }
+}
+
+/// A TCP listener on `ip` (such as "127.0.0.2") and `port` (0 picks one).
+pub fn tcp_listen_on(ip: str, port: u16) -> (i32, u16) needs { std.sys.Net } fails { std.sys.IoError, std.Malformed } {
+    let addr = std.sys.SocketAddr.v4(std.sys.Ipv4Addr.parse(ip)?, port)
+    let fd = std.sys.Net.listen(addr, std.sys.ListenOptions { backlog: 8 })?
+    errdefer std.sys.Net.close_quiet(move fd)
+    let got = std.sys.Net.local_port(fd)?
+    (std.os.into_raw(move fd), got)
+}
+
+/// A loopback port with nothing listening on it.
+pub fn closed_port() -> u16 needs { std.sys.Net } fails { std.sys.IoError } {
+    let (raw, port) = tcp_listen_local(0)?
+    std.sys.Net.close_quiet(std.os.from_raw(raw))
+    port
+}
+
+/// Serves one connection on the listener `raw` by `script`, then closes the listener.
+/// Returns the command lines received, in order, with `SEEN_TLS` or `SEEN_TLS_FAILED` after a
+/// STARTTLS that it agreed to.
+pub fn serve_smtp_once(raw: i32, script: view SmtpScript) -> Vec<str> needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random } {
+    serve_smtp(raw, script, 1)
+}
+
+/// Like `serve_smtp_once`, for up to `connections` connections one after another, with every
+/// connection's lines in one list.
+pub fn serve_smtp(raw: i32, script: view SmtpScript, connections: u64) -> Vec<str> needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random } {
+    let listener = std.os.from_raw(raw)
+    defer std.sys.Net.close_quiet(move listener)
+    let seen: Vec<str> = []
+    for _ in 0..connections {
+        let ready = email_verifier.netio.wait_readable(listener, 10000) ?? false
+        if !ready { return seen }
+        let fd = std.sys.Net.accept(listener) catch { std.sys.IoError { .. } => return seen }
+        let conn = email_verifier.netio.Conn.clear(move fd)
+        let _ = try converse(mut conn, script, mut seen)
+        conn.close()
+    }
+    seen
+}
+
+priv fn converse(mut conn: email_verifier.netio.Conn, script: view SmtpScript, mut seen: Vec<str>) needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random } fails { email_verifier.netio.ConnError } {
+    if script.silent {
+        // Hold the connection until the client gives up.
+        let _ = conn.recv(mut std.bytes.Bytes.new(), 10000)?
+        return
+    }
+    say(mut conn, script.greeting)?
+    let inbox = std.bytes.Bytes.new()
+    let encrypted = false
+    while true {
+        let .Some(nl) = first_newline(inbox.view_of()) else {
+            if conn.recv(mut inbox, 10000)? == 0 { return }
+            continue
+        }
+        let line = std.text.from_utf8_lossy(inbox.view_of()[0..nl]).trim()
+        inbox.consume(nl + 1)
+        seen.push(line.clone())
+        let verb = std.text.ascii_upper_str(line.splitn(" ", 2)[0].clone())
+        if verb == "EHLO" {
+            say(mut conn, if encrypted { script.ehlo_tls } else { script.ehlo })?
+        } else if verb == "HELO" {
+            say(mut conn, script.helo)?
+        } else if verb == "STARTTLS" {
+            say(mut conn, script.starttls)?
+            if script.starttls.starts_with("220") {
+                let server = test_tls_server() catch { e => fail .Failed { detail: "bad test certificate: ${std.text.show(e)}" } }
+                let started = try conn.start_tls_server(server, 10000)
+                server.close()
+                if started is .Err(_) {
+                    seen.push(SEEN_TLS_FAILED.clone())
+                    return
+                }
+                seen.push(SEEN_TLS.clone())
+                encrypted = true
+                inbox.clear()
+            }
+        } else if verb.starts_with("MAIL") {
+            say(mut conn, script.mail)?
+        } else if verb.starts_with("RCPT") {
+            say(mut conn, rcpt_reply(script, line))?
+        } else if verb == "RSET" || verb == "NOOP" {
+            say(mut conn, "250 2.0.0 OK")?
+        } else if verb == "DATA" {
+            say(mut conn, "354 go ahead")?
+        } else if verb == "QUIT" {
+            say(mut conn, "221 2.0.0 bye")?
+            return
+        } else {
+            say(mut conn, "502 5.5.2 command not recognized")?
+        }
+    }
+}
+
+priv fn rcpt_reply(script: view SmtpScript, line: str) -> str {
+    let open = line.find("<") ?? 0
+    let close = line.rfind(">") ?? line.len()
+    let address = if close > open { std.text.ascii_lower_str(line[open + 1..close].clone()) } else { "" }
+    for r in script.rcpt.view_of() {
+        if r.address == address { return r.reply.clone() }
+    }
+    script.rcpt_default.clone()
+}
+
+priv fn say(mut conn: email_verifier.netio.Conn, reply: str) needs { std.sys.Net, std.sys.Poll } fails { email_verifier.netio.ConnError } {
+    conn.send(std.bytes.of_str("$reply\r\n").view_of(), 10000)?
+}
+
+priv fn first_newline(b: [u8]) -> Option<u64> {
+    for i in 0..b.len() {
+        if b[i] == '\n' { return .Some(i) }
+    }
+    .None
+}

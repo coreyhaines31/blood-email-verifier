@@ -1,0 +1,9 @@
+namespace email_verifier.netio
+
+/// Runs a TLS 1.3 server handshake on the clear connection, for the fake STARTTLS server.
+pub fn Conn.start_tls_server(mut c: Conn, server: tls.TlsServer, timeout_ms: u64) needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random } fails { ConnError } {
+    let seed = random_seed()?
+    let fd = take_clear(mut c)?
+    let hs = tls.io.Handshake.server_manual(server, move fd, seed)
+    drive(mut c, move hs, timeout_ms)?
+}

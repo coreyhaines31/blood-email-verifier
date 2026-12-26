@@ -1,0 +1,239 @@
+/// Runs every check for one address and turns the results into a verdict:
+///
+/// - `deliverable`: the mail server accepted the address and rejected a random one.
+/// - `undeliverable`: bad syntax, no such domain, no mail servers, or the server rejected it.
+/// - `risky`: the domain is on the disposable list, and nothing made it undeliverable.
+/// - `unknown`: anything else, including catch-all domains, greylisting, timeouts and
+///   unreachable servers. The verifier never guesses.
+namespace email_verifier.verify
+
+pub struct Options {
+    pub dns: email_verifier.resolver.Options,
+    pub smtp: email_verifier.smtp.Options,
+    pub probe_smtp: bool = true,
+}
+
+@derive(Copy, Show, Eq)
+pub enum Verdict {
+    Deliverable
+    Undeliverable
+    Risky
+    Unknown
+}
+
+pub fn Verdict.label(v: Verdict) -> str {
+    match v {
+        .Deliverable => "deliverable",
+        .Undeliverable => "undeliverable",
+        .Risky => "risky",
+        .Unknown => "unknown",
+    }
+}
+
+@derive(std.Json, Show)
+pub struct SyntaxReport {
+    pub valid: bool,
+    pub local: str,
+    pub domain: str,
+    /// Why it isn't valid, or "".
+    pub reason: str,
+}
+
+@derive(std.Json, Show)
+pub struct MailServer {
+    pub preference: u16,
+    pub host: str,
+    pub addresses: Vec<str>,
+}
+
+@derive(std.Json, Show)
+pub struct DomainReport {
+    /// "ok", "not_found", "null_mx", "no_mail_servers", "dns_error" or "skipped".
+    pub status: str,
+    /// "mx" when MX records name the servers, "implicit" when the domain's own address is
+    /// used because it has no MX records, else "".
+    pub mx_source: str,
+    pub mail_servers: Vec<MailServer>,
+    /// The DNS failure, or "".
+    pub error: str,
+}
+
+@derive(std.Json, Show)
+pub struct DisposableReport {
+    pub disposable: bool,
+    /// The list entry that matched, or "".
+    pub matched: str,
+}
+
+@derive(std.Json, Show)
+pub struct AttemptReport {
+    pub host: str,
+    pub ip: str,
+    pub outcome: str,
+}
+
+@derive(std.Json, Show)
+pub struct SmtpReport {
+    /// A `smtp.Mailbox` label, such as "accepted" or "greylisted".
+    pub mailbox: str,
+    /// "yes", "no", "unknown" or "not_checked".
+    pub catch_all: str,
+    /// A `smtp.StartTls` label: "encrypted", "not_offered", "refused", "failed" or
+    /// "not_checked". Anything but "encrypted" means the probe ran without encryption.
+    pub tls: str,
+    /// The MX host that gave the deciding reply, or "".
+    pub server: str,
+    pub code: Option<u16>,
+    pub enhanced_code: str,
+    pub reply: str,
+    pub attempts: Vec<AttemptReport>,
+}
+
+@derive(std.Json, Show)
+pub struct Report {
+    pub address: str,
+    pub verdict: str,
+    pub reason: str,
+    pub syntax: SyntaxReport,
+    pub domain: DomainReport,
+    pub disposable: DisposableReport,
+    pub smtp: SmtpReport,
+}
+
+/// Checks `input`. `decoy_local` is the local part to use for the catch-all check.
+pub fn check(opts: Options, input: str, decoy_local: str) -> Report needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random } {
+    let address = input.trim()
+    let parsed = email_verifier.address.parse(address) catch {
+        p => return Report {
+            address,
+            verdict: Verdict.Undeliverable.label(),
+            reason: "invalid syntax: ${p.describe()}",
+            syntax: SyntaxReport { valid: false, local: "", domain: "", reason: p.describe() },
+            domain: skipped_domain(),
+            disposable: DisposableReport { disposable: false, matched: "" },
+            smtp: skipped_smtp(),
+        },
+    }
+    let syntax = SyntaxReport { valid: true, local: parsed.local.clone(), domain: parsed.domain.clone(), reason: "" }
+    let matched = email_verifier.disposable.match_of(parsed.domain)
+    let disposable = DisposableReport { disposable: matched.is_some(), matched: matched ?? "" }
+    let canonical = "${parsed.local}@${parsed.domain}"
+
+    let route = email_verifier.resolver.route(opts.dns, parsed.domain) catch {
+        f => {
+            let domain = DomainReport { status: "dns_error", mx_source: "", mail_servers: [], error: f.describe() }
+            let (verdict, reason) = with_disposable(.Unknown, "DNS lookup failed: ${f.describe()}", disposable)
+            return Report { address: canonical, verdict: verdict.label(), reason, syntax, domain, disposable, smtp: skipped_smtp() }
+        },
+    }
+    let (status, source, hosts, dead_reason): (str, str, Vec<email_verifier.dns.Mx>, str) = match move route {
+        .NoDomain => ("not_found", "", [], "the domain doesn't exist"),
+        .NullMx => ("null_mx", "", [], "the domain says it accepts no mail (null MX)"),
+        .NoMailHosts => ("no_mail_servers", "", [], "the domain has no mail servers"),
+        .Implicit => ("ok", "implicit", [email_verifier.dns.Mx { preference: 0, host: parsed.domain.clone() }], ""),
+        .Mx { records } => ("ok", "mx", records, ""),
+    }
+    if status != "ok" {
+        let domain = DomainReport { status, mx_source: "", mail_servers: [], error: "" }
+        return Report { address: canonical, verdict: Verdict.Undeliverable.label(), reason: dead_reason, syntax, domain, disposable, smtp: skipped_smtp() }
+    }
+
+    // Resolve the hosts the probe may try; list the rest without addresses.
+    let servers: Vec<MailServer> = []
+    let targets: Vec<email_verifier.smtp.Target> = []
+    let dns_note = ""
+    for i in 0..hosts.len() {
+        let h = hosts[i].host.clone()
+        let addrs: Vec<std.sys.IpAddr> = []
+        if i < opts.smtp.max_hosts {
+            addrs = email_verifier.resolver.addresses(opts.dns, h) catch {
+                f => {
+                    dns_note = "couldn't resolve $h: ${f.describe()}"
+                    []
+                },
+            }
+        }
+        let texts: Vec<str> = []
+        for ip in addrs.view_of() { texts.push(ip.text()) }
+        servers.push(MailServer { preference: hosts[i].preference, host: h.clone(), addresses: texts })
+        if i < opts.smtp.max_hosts { targets.push(email_verifier.smtp.Target { host: h, addrs }) }
+    }
+    let domain = DomainReport { status: "ok", mx_source: source, mail_servers: servers, error: dns_note }
+
+    if !opts.probe_smtp {
+        let (verdict, reason) = with_disposable(.Unknown, "mail servers found; the mailbox wasn't probed", disposable)
+        return Report { address: canonical, verdict: verdict.label(), reason, syntax, domain, disposable, smtp: skipped_smtp() }
+    }
+    let decoy = "$decoy_local@${parsed.domain}"
+    let p = email_verifier.smtp.probe(opts.smtp, targets, canonical, decoy)
+    let (base, why) = decide(p)
+    let (verdict, reason) = with_disposable(base, why, disposable)
+    let attempts: Vec<AttemptReport> = []
+    for a in p.attempts.view_of() { attempts.push(AttemptReport { host: a.host.clone(), ip: a.ip.clone(), outcome: a.outcome.clone() }) }
+    let (code, enhanced, reply_text): (Option<u16>, str, str) = match p.reply {
+        .Some(r) => (.Some(r.code), r.enhanced.clone(), r.summary()),
+        .None => (.None, "", ""),
+    }
+    let smtp = SmtpReport {
+        mailbox: p.mailbox.label(),
+        catch_all: p.catch_all.label(),
+        tls: p.tls.label(),
+        server: p.host.clone(),
+        code,
+        enhanced_code: enhanced,
+        reply: reply_text,
+        attempts,
+    }
+    Report { address: canonical, verdict: verdict.label(), reason, syntax, domain, disposable, smtp }
+}
+
+/// A random local part for the catch-all check, such as "verify-probe-1f2e3d4c5b6a".
+pub fn random_decoy() -> str needs { std.sys.Random } {
+    let bytes = std.sys.Random.bytes(6) ?? [0u8, 0u8, 0u8, 0u8, 0u8, 0u8]
+    "verify-probe-${std.enc.hex_str(bytes)}"
+}
+
+/// The verdict a finished probe supports, and why.
+pub fn decide(p: view email_verifier.smtp.Probe) -> (Verdict, str) {
+    let said = match p.reply {
+        .Some(r) => " (${r.summary()})",
+        .None => "",
+    }
+    match p.mailbox {
+        .Accepted => match p.catch_all {
+            .No => (.Deliverable, "the mail server accepted the address and rejected a random one"),
+            .Yes => (.Unknown, "the domain accepts mail for any address (catch-all), so this mailbox can't be confirmed"),
+            .Unknown => (.Unknown, "the mail server accepted the address, but catch-all couldn't be ruled out"),
+            .NotChecked => (.Unknown, "the mail server accepted the address; the catch-all check was off, so it can't be confirmed"),
+        },
+        .Rejected => (.Undeliverable, "the mail server rejected the address$said"),
+        .Greylisted => (.Unknown, "the mail server greylisted the probe$said; try again in a few minutes"),
+        .TempFailure => (.Unknown, "the mail server had a temporary failure$said; try again later"),
+        .Blocked => (.Unknown, "the mail server refused to answer$said"),
+        .Unreachable => (.Unknown, "couldn't reach any mail server on the SMTP port (many networks block outbound port 25)"),
+        .ProtocolError => (.Unknown, "a mail server replied with something that isn't SMTP"),
+        .Skipped => (.Unknown, "the mailbox wasn't probed"),
+    }
+}
+
+priv fn with_disposable(v: Verdict, reason: str, d: view DisposableReport) -> (Verdict, str) {
+    if !d.disposable || v == .Undeliverable { return (v, reason.clone()) }
+    (.Risky, "disposable domain (matches ${d.matched}); $reason")
+}
+
+priv fn skipped_domain() -> DomainReport {
+    DomainReport { status: "skipped", mx_source: "", mail_servers: [], error: "" }
+}
+
+priv fn skipped_smtp() -> SmtpReport {
+    SmtpReport {
+        mailbox: email_verifier.smtp.Mailbox.Skipped.label(),
+        catch_all: email_verifier.smtp.CatchAll.NotChecked.label(),
+        tls: email_verifier.smtp.StartTls.NotChecked.label(),
+        server: "",
+        code: .None,
+        enhanced_code: "",
+        reply: "",
+        attempts: [],
+    }
+}

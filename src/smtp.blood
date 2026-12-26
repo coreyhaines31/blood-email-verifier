@@ -1,0 +1,482 @@
+/// The SMTP probe. It connects to a domain's mail servers in preference order, says EHLO,
+/// switches to TLS with STARTTLS when the server offers it, gives a sender with MAIL FROM, and
+/// asks RCPT TO for the address. It never sends DATA, so no message is ever sent, and it ends
+/// every session with QUIT.
+///
+/// When the server accepts the address, the probe asks RCPT TO once more for a random address
+/// at the same domain. A server that accepts that too accepts every address ("catch-all"), so
+/// its yes says nothing about the real mailbox.
+namespace email_verifier.smtp
+
+/// Replies longer than this per line are refused as garbage.
+pub const MAX_LINE: u64 = 4096
+/// Multi-line replies longer than this are refused as garbage.
+pub const MAX_LINES: u64 = 128
+
+/// How to probe.
+pub struct Options {
+    pub port: u16 = 25,
+    /// The name given in EHLO. Many servers check that it resolves; use a name you control.
+    pub helo: str,
+    /// The MAIL FROM address. Empty sends the null reverse path `<>`.
+    pub mail_from: str = "",
+    /// For connecting and for each reply.
+    pub timeout_ms: u64 = 15000,
+    /// How many MX hosts to try before giving up.
+    pub max_hosts: u64 = 3,
+    pub check_catch_all: bool = true,
+    /// The CAs a STARTTLS certificate must chain to. When the check fails, the probe reconnects
+    /// and goes on without TLS, so an empty store means every session ends up in the clear.
+    pub roots: tls.TrustStore = tls.TrustStore.new(),
+}
+
+/// A mail server and its addresses, in the order to try them.
+pub struct Target {
+    pub host: str,
+    pub addrs: Vec<std.sys.IpAddr>,
+}
+
+/// One server reply. `enhanced` is the RFC 3463 status code, such as "5.1.1", or "".
+/// `text` is every line's text joined by spaces, without the enhanced code.
+@derive(Show, Eq)
+pub struct Reply {
+    pub code: u16,
+    pub enhanced: str,
+    pub text: str,
+}
+
+/// The reply as the server would show it, such as "550 5.1.1 no such user".
+pub fn Reply.summary(r: Reply) -> str {
+    let s = "${r.code}"
+    if !r.enhanced.is_empty() { s.push(" ${r.enhanced}") }
+    if !r.text.is_empty() { s.push(" ${r.text}") }
+    s
+}
+
+/// What the server said about the mailbox.
+@derive(Copy, Show, Eq)
+pub enum Mailbox {
+    /// RCPT TO got 250 or 251.
+    Accepted
+    /// RCPT TO got a permanent "no such mailbox" kind of failure.
+    Rejected
+    /// RCPT TO got a temporary failure that mentions greylisting. Try again later.
+    Greylisted
+    /// A temporary (4xx) failure. Try again later.
+    TempFailure
+    /// The server refused the probe by policy (5.7.x, a 554, or it refused the session), so it
+    /// said nothing about the mailbox.
+    Blocked
+    /// No server could be reached or none finished the greeting in time.
+    Unreachable
+    /// A server replied with something that isn't SMTP.
+    ProtocolError
+    /// The probe didn't run.
+    Skipped
+}
+
+pub fn Mailbox.label(m: Mailbox) -> str {
+    match m {
+        .Accepted => "accepted",
+        .Rejected => "rejected",
+        .Greylisted => "greylisted",
+        .TempFailure => "temporary_failure",
+        .Blocked => "blocked",
+        .Unreachable => "unreachable",
+        .ProtocolError => "protocol_error",
+        .Skipped => "skipped",
+    }
+}
+
+/// Whether the server accepts mail for any address at the domain.
+@derive(Copy, Show, Eq)
+pub enum CatchAll {
+    /// It accepted a random address too, so the mailbox's status is unknown.
+    Yes
+    /// It rejected a random address.
+    No
+    /// The check ran but got no clear answer.
+    Unknown
+    /// The check didn't run, because the address wasn't accepted or the check is off.
+    NotChecked
+}
+
+pub fn CatchAll.label(c: CatchAll) -> str {
+    match c {
+        .Yes => "yes",
+        .No => "no",
+        .Unknown => "unknown",
+        .NotChecked => "not_checked",
+    }
+}
+
+/// What happened with STARTTLS (RFC 3207) on the server that decided the probe.
+@derive(Copy, Show, Eq)
+pub enum StartTls {
+    /// The session switched to TLS 1.3, with a verified certificate, before MAIL FROM.
+    Encrypted
+    /// The server didn't offer STARTTLS, so the probe went on without encryption.
+    NotOffered
+    /// The server offered STARTTLS but refused the command, so the probe went on without
+    /// encryption.
+    Refused
+    /// The TLS handshake failed (an untrusted certificate, or a server without TLS 1.3, for
+    /// example), so the probe reconnected and went on without encryption.
+    Failed
+    /// No session got as far as EHLO.
+    NotChecked
+}
+
+pub fn StartTls.label(t: StartTls) -> str {
+    match t {
+        .Encrypted => "encrypted",
+        .NotOffered => "not_offered",
+        .Refused => "refused",
+        .Failed => "failed",
+        .NotChecked => "not_checked",
+    }
+}
+
+/// Whether an EHLO reply lists the STARTTLS extension.
+pub fn offers_starttls(ehlo: Reply) -> bool {
+    if ehlo.code != 250 { return false }
+    for w in ehlo.text.split(" ").view_of() {
+        if std.text.ascii_upper_str(w) == "STARTTLS" { return true }
+    }
+    false
+}
+
+/// One connection attempt and how it ended.
+@derive(Show)
+pub struct Attempt {
+    pub host: str,
+    pub ip: str,
+    pub outcome: str,
+}
+
+/// The probe's result. `host` and `reply` come from the server that decided `mailbox`, if any.
+@derive(Show)
+pub struct Probe {
+    pub mailbox: Mailbox,
+    pub catch_all: CatchAll,
+    pub tls: StartTls,
+    pub host: str,
+    pub reply: Option<Reply>,
+    pub attempts: Vec<Attempt>,
+}
+
+/// A reply line that isn't SMTP.
+@derive(Show)
+pub struct BadReply {
+    pub line: str,
+}
+
+/// Splits a byte stream into SMTP replies, handling multi-line replies (`250-...`) and replies
+/// split across reads.
+pub struct Reader {
+    priv inbox: std.bytes.Bytes,
+    priv code: u16 = 0,
+    priv lines: Vec<str> = [],
+    priv enhanced: str = "",
+}
+
+pub fn Reader.new() -> Reader {
+    Reader { inbox: std.bytes.Bytes.new() }
+}
+
+pub fn Reader.feed(mut r: Reader, bytes: [u8]) {
+    r.inbox.push_bytes(bytes)
+}
+
+/// The next whole reply in what has been fed, or `.None` when it needs more bytes.
+pub fn Reader.next(mut r: Reader) -> Option<Reply> fails { BadReply } {
+    while true {
+        let .Some(nl) = find_newline(r.inbox.view_of()) else {
+            if r.inbox.len() > MAX_LINE { fail BadReply { line: "(a line longer than $MAX_LINE bytes)" } }
+            return .None
+        }
+        let end = if nl > 0 && r.inbox.view_of()[nl - 1] == '\r' { nl - 1 } else { nl }
+        let line = std.text.from_utf8_lossy(r.inbox.view_of()[0..end])
+        r.inbox.consume(nl + 1)
+        if line.len() > MAX_LINE { fail BadReply { line: line[0..80].clone() } }
+        if line.len() < 3 || !is_digit(line.byte(0)) || !is_digit(line.byte(1)) || !is_digit(line.byte(2)) {
+            fail BadReply { line }
+        }
+        let code = ((line.byte(0) - '0').to_u16() * 100) + ((line.byte(1) - '0').to_u16() * 10) + (line.byte(2) - '0').to_u16()
+        if code < 200 || code > 599 { fail BadReply { line } }
+        if r.lines.len() > 0 && code != r.code { fail BadReply { line } }
+        let sep: u8 = if line.len() > 3 { line.byte(3) } else { ' ' }
+        if sep != ' ' && sep != '-' { fail BadReply { line } }
+        let text = if line.len() > 4 { line[4..].trim() } else { "" }
+        if r.lines.len() == 0 {
+            r.code = code
+            let (enhanced, rest) = split_enhanced(text, code)
+            r.enhanced = enhanced
+            r.lines.push(rest)
+        } else {
+            let (_, rest) = split_enhanced(text, code)
+            r.lines.push(rest)
+        }
+        if sep == '-' {
+            if r.lines.len() > MAX_LINES { fail BadReply { line: "(more than $MAX_LINES lines in one reply)" } }
+            continue
+        }
+        let lines = std.mem.take(mut r.lines)
+        let enhanced = std.mem.take(mut r.enhanced)
+        return .Some(Reply { code, enhanced, text: std.text.join(lines, " ").trim() })
+    }
+    .None
+}
+
+/// The mailbox status a RCPT TO reply means.
+pub fn classify_rcpt(r: Reply) -> Mailbox {
+    if r.code == 250 || r.code == 251 { return .Accepted }
+    if r.code >= 400 && r.code < 500 { return temporary(r) }
+    if r.code >= 500 {
+        if r.enhanced.starts_with("5.7.") { return .Blocked }
+        if r.code == 554 && r.enhanced.is_empty() { return .Blocked }
+        return .Rejected
+    }
+    // 252 "cannot verify" and anything else in 2xx or 3xx: the server won't say.
+    .Blocked
+}
+
+/// What a RCPT TO reply for the random decoy address says about catch-all.
+pub fn classify_decoy(r: Reply) -> CatchAll {
+    match classify_rcpt(r) {
+        .Accepted => .Yes,
+        .Rejected => .No,
+        _ => .Unknown,
+    }
+}
+
+/// Probes `address` at each target in turn. `decoy` is the random address for the catch-all
+/// check, at the same domain.
+pub fn probe(opts: Options, targets: [Target], address: str, decoy: str) -> Probe needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random } {
+    let attempts: Vec<Attempt> = []
+    let refusal: Option<Reply> = .None
+    let refusal_tls: StartTls = .NotChecked
+    let saw_garbage = false
+    let hosts: u64 = 0
+    for t in targets {
+        if hosts >= opts.max_hosts { break }
+        hosts += 1
+        if t.addrs.is_empty() {
+            attempts.push(Attempt { host: t.host.clone(), ip: "", outcome: "no address records" })
+            continue
+        }
+        // At most two addresses per host, so one dead host can't eat the whole budget.
+        let n = std.num.min(t.addrs.len(), 2)
+        for i in 0..n {
+            let addr = std.sys.SocketAddr.from_ip(t.addrs[i], opts.port)
+            let ip = addr.text()
+            let s = try session(opts, t.host, addr, address, decoy, true)
+            // A failed handshake leaves nothing to talk to, so reconnect and go on in the clear,
+            // as mail servers do with each other.
+            let tls_failed = false
+            if s is .Ok(Session.TlsFailed { detail }) {
+                attempts.push(Attempt { host: t.host.clone(), ip: ip.clone(), outcome: "STARTTLS failed: $detail; retrying without TLS" })
+                tls_failed = true
+                s = try session(opts, t.host, addr, address, decoy, false)
+            }
+            match move s {
+                .Err(e) => {
+                    if e is .Protocol { .. } { saw_garbage = true }
+                    attempts.push(Attempt { host: t.host.clone(), ip, outcome: e.describe() })
+                },
+                .Ok(.Decided { mailbox, catch_all, reply, tls }) => {
+                    attempts.push(Attempt { host: t.host.clone(), ip, outcome: "RCPT TO: ${reply.summary()}" })
+                    let tls = if tls_failed { StartTls.Failed } else { tls }
+                    return Probe { mailbox, catch_all, tls, host: t.host.clone(), reply: .Some(reply), attempts }
+                },
+                .Ok(.Refused { reply, stage, tls }) => {
+                    attempts.push(Attempt { host: t.host.clone(), ip, outcome: "$stage: ${reply.summary()}" })
+                    refusal = .Some(reply)
+                    refusal_tls = if tls_failed { StartTls.Failed } else { tls }
+                    break
+                },
+                .Ok(.TlsFailed { detail }) => {
+                    attempts.push(Attempt { host: t.host.clone(), ip, outcome: "STARTTLS failed: $detail" })
+                },
+            }
+        }
+    }
+    let mailbox: Mailbox = match refusal {
+        .Some(r) => if r.code >= 400 && r.code < 500 { temporary(r) } else { .Blocked },
+        .None => if saw_garbage { .ProtocolError } else { .Unreachable },
+    }
+    Probe { mailbox, catch_all: .NotChecked, tls: refusal_tls, host: "", reply: refusal, attempts }
+}
+
+/// Why a session ended before the server said anything about the mailbox.
+@derive(Show)
+pub enum SessionError {
+    Network { detail: str }
+    Timeout { stage: str }
+    Closed { stage: str }
+    Protocol { detail: str }
+}
+
+pub fn SessionError.describe(e: SessionError) -> str {
+    match e {
+        .Network { detail } => detail.clone(),
+        .Timeout { stage } => "no reply to $stage in time",
+        .Closed { stage } => "the server closed the connection before replying to $stage",
+        .Protocol { detail } => detail.clone(),
+    }
+}
+
+priv enum Session {
+    Decided { mailbox: Mailbox, catch_all: CatchAll, reply: Reply, tls: StartTls }
+    Refused { reply: Reply, stage: str, tls: StartTls }
+    /// The server agreed to STARTTLS but the handshake failed, which leaves the connection
+    /// unusable.
+    TlsFailed { detail: str }
+}
+
+/// One SMTP session with the server at `addr`, named `host`. With `starttls`, it switches to TLS
+/// when the server offers it.
+priv fn session(opts: view Options, host: str, addr: std.sys.SocketAddr, rcpt: str, decoy: str, starttls: bool) -> Session needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random } fails { SessionError } {
+    let fd = email_verifier.netio.connect(addr, opts.timeout_ms) catch {
+        e => fail .Network { detail: email_verifier.netio.describe(e) },
+    }
+    let c = email_verifier.netio.Conn.clear(move fd)
+    let res = try dialog(opts, mut c, host, rcpt, decoy, starttls)
+    c.close()
+    match move res {
+        .Ok(s) => s,
+        .Err(e) => fail e,
+    }
+}
+
+priv fn dialog(opts: view Options, mut c: email_verifier.netio.Conn, host: str, rcpt: str, decoy: str, starttls: bool) -> Session needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random } fails { SessionError } {
+    let r = Reader.new()
+    let greeting = read_reply(mut c, mut r, opts.timeout_ms, "the greeting")?
+    if greeting.code != 220 { return .Refused { reply: greeting, stage: "greeting", tls: .NotChecked } }
+    let tls: StartTls = .NotOffered
+    let hello = command(mut c, mut r, "EHLO ${opts.helo}", opts.timeout_ms, "EHLO")?
+    if hello.code != 250 {
+        let helo = command(mut c, mut r, "HELO ${opts.helo}", opts.timeout_ms, "HELO")?
+        if helo.code != 250 {
+            quit(mut c, mut r)
+            return .Refused { reply: helo, stage: "HELO", tls: .NotChecked }
+        }
+    } else if starttls && offers_starttls(hello) {
+        let answer = command(mut c, mut r, "STARTTLS", opts.timeout_ms, "STARTTLS")?
+        if answer.code == 220 {
+            // Anything after the 220 arrived in the clear, before TLS, so trusting it would let
+            // an attacker inject replies into the encrypted session (RFC 3207 §4.2).
+            if !r.inbox.is_empty() { return .TlsFailed { detail: "the server sent more after its STARTTLS reply" } }
+            c.start_tls_client(host, opts.roots, opts.timeout_ms) catch {
+                e => return .TlsFailed { detail: conn_detail(e) },
+            }
+            tls = .Encrypted
+            // RFC 3207 §4.2: forget what the server said before TLS and greet it again.
+            r = Reader.new()
+            let again = command(mut c, mut r, "EHLO ${opts.helo}", opts.timeout_ms, "EHLO after STARTTLS")?
+            if again.code != 250 {
+                quit(mut c, mut r)
+                return .Refused { reply: again, stage: "EHLO after STARTTLS", tls }
+            }
+        } else {
+            tls = .Refused
+        }
+    }
+    let mail = command(mut c, mut r, "MAIL FROM:<${opts.mail_from}>", opts.timeout_ms, "MAIL FROM")?
+    if mail.code != 250 {
+        quit(mut c, mut r)
+        return .Refused { reply: mail, stage: "MAIL FROM", tls }
+    }
+    let reply = command(mut c, mut r, "RCPT TO:<$rcpt>", opts.timeout_ms, "RCPT TO")?
+    let mailbox = classify_rcpt(reply)
+    let catch_all: CatchAll = .NotChecked
+    if mailbox == .Accepted && opts.check_catch_all {
+        catch_all = try {
+            classify_decoy(command(mut c, mut r, "RCPT TO:<$decoy>", opts.timeout_ms, "RCPT TO")?)
+        } catch {
+            SessionError.Network { .. } | SessionError.Timeout { .. } | SessionError.Closed { .. } | SessionError.Protocol { .. } => .Unknown,
+        }
+    }
+    quit(mut c, mut r)
+    .Decided { mailbox, catch_all, reply, tls }
+}
+
+priv fn command(mut c: email_verifier.netio.Conn, mut r: Reader, line: str, timeout_ms: u64, stage: str) -> Reply needs { std.sys.Net, std.sys.Poll } fails { SessionError } {
+    c.send(std.bytes.of_str("$line\r\n").view_of(), timeout_ms) catch {
+        e => fail session_error(e, stage),
+    }
+    read_reply(mut c, mut r, timeout_ms, stage)?
+}
+
+priv fn read_reply(mut c: email_verifier.netio.Conn, mut r: Reader, timeout_ms: u64, stage: str) -> Reply needs { std.sys.Net, std.sys.Poll } fails { SessionError } {
+    while true {
+        let got = r.next() catch { BadReply { line } => fail .Protocol { detail: "the reply to $stage isn't SMTP: $line" } }
+        if got is .Some(_) { return got ?? Reply { code: 0, enhanced: "", text: "" } }
+        let buf = std.bytes.Bytes.with_capacity(4096)
+        let n = c.recv(mut buf, timeout_ms) catch {
+            e => fail session_error(e, stage),
+        }
+        if n == 0 { fail .Closed { stage: stage.clone() } }
+        r.feed(buf.view_of())
+    }
+    fail .Closed { stage: stage.clone() }
+}
+
+priv fn session_error(e: email_verifier.netio.ConnError, stage: str) -> SessionError {
+    match e {
+        .Timeout => .Timeout { stage: stage.clone() },
+        .Closed => .Closed { stage: stage.clone() },
+        .Failed { detail } => .Network { detail: detail.clone() },
+    }
+}
+
+priv fn conn_detail(e: email_verifier.netio.ConnError) -> str {
+    match e {
+        .Timeout => "no TLS handshake in time",
+        .Closed => "the server closed the connection",
+        .Failed { detail } => detail.clone(),
+    }
+}
+
+/// Says QUIT and waits briefly for the goodbye. The session's answer is already in hand, so a
+/// server that hangs up instead of saying goodbye changes nothing.
+priv fn quit(mut c: email_verifier.netio.Conn, mut r: Reader) needs { std.sys.Net, std.sys.Poll } {
+    let _ = command(mut c, mut r, "QUIT", 2000, "QUIT") catch {
+        SessionError.Network { .. } | SessionError.Timeout { .. } | SessionError.Closed { .. } | SessionError.Protocol { .. } => return,
+    }
+}
+
+priv fn temporary(r: Reply) -> Mailbox {
+    let t = std.text.ascii_lower_str(r.text)
+    if t.contains("greylist") || t.contains("graylist") || t.contains("grey-list") || t.contains("gray-list") || t.contains("greylisted") {
+        .Greylisted
+    } else {
+        .TempFailure
+    }
+}
+
+/// Splits a leading RFC 3463 code like "5.1.1" off `text` when its class matches `code`.
+priv fn split_enhanced(text: str, code: u16) -> (str, str) {
+    let words = text.splitn(" ", 2)
+    let first = words[0]
+    let parts = first.split(".")
+    if parts.len() != 3 { return ("", text.clone()) }
+    for p in parts.view_of() {
+        if p.is_empty() || p.len() > 3 { return ("", text.clone()) }
+        for i in 0..p.len() {
+            if !is_digit(p.byte(i)) { return ("", text.clone()) }
+        }
+    }
+    if parts[0].len() != 1 || parts[0].byte(0) != ('0' + (code / 100).to_u8()) { return ("", text.clone()) }
+    let rest = if words.len() > 1 { words[1].trim() } else { "" }
+    (first.clone(), rest)
+}
+
+priv fn find_newline(b: [u8]) -> Option<u64> {
+    for i in 0..b.len() {
+        if b[i] == '\n' { return .Some(i) }
+    }
+    .None
+}
+
+priv fn is_digit(c: u8) -> bool { c >= '0' && c <= '9' }

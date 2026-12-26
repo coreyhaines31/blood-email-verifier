@@ -1,0 +1,306 @@
+namespace email_verifier.smtp
+
+priv fn reply_of(raw: str) -> Reply {
+    let r = Reader.new()
+    r.feed(std.bytes.of_str(raw).view_of())
+    (r.next() ?? .None) ?? Reply { code: 0, enhanced: "?", text: "no reply" }
+}
+
+priv fn is_bad(raw: str) -> bool {
+    let r = Reader.new()
+    r.feed(std.bytes.of_str(raw).view_of())
+    try {
+        let _ = r.next()?
+        false
+    } catch {
+        BadReply { .. } => true,
+    }
+}
+
+priv fn opts(port: u16, timeout_ms: u64) -> Options {
+    Options { port, helo: "verifier.test", timeout_ms }
+}
+
+priv fn local_target(host: str, ip: str) -> Target {
+    Target { host: host.clone(), addrs: [.V4(std.sys.Ipv4Addr.parse(ip) ?? std.sys.Ipv4Addr.UNSPECIFIED)] }
+}
+
+/// Probes "user@example.test" against one fake server running `script`.
+priv fn probe_fake(script: email_verifier.testkit.SmtpScript, timeout_ms: u64) -> (Probe, Vec<str>) needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, std.tasks.Tasks } fails { std.sys.IoError } {
+    probe_tls(script, opts(0, timeout_ms), "mx.example.test", 1)?
+}
+
+/// Probes "user@example.test" at `host` (127.0.0.1) with `o`, against a fake server that runs
+/// `script` for up to `connections` connections. `o.port` is replaced by the server's.
+priv fn probe_tls(script: email_verifier.testkit.SmtpScript, move o: Options, host: str, connections: u64) -> (Probe, Vec<str>) needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, std.tasks.Tasks } fails { std.sys.IoError } {
+    let (raw, port) = email_verifier.testkit.tcp_listen_local(0)?
+    o.port = port
+    scope {
+        let server = fork { email_verifier.testkit.serve_smtp(raw, script, connections) }
+        let p = probe(o, [local_target(host, "127.0.0.1")], "user@example.test", "decoy-123@example.test")
+        (p, std.tasks.Task.join_ok(move server))
+    }
+}
+
+/// Options that trust the fake server's test CA.
+priv fn tls_opts() -> Options {
+    Options { port: 0, helo: "verifier.test", timeout_ms: 3000, roots: email_verifier.testkit.test_roots() }
+}
+
+priv fn starttls_script() -> email_verifier.testkit.SmtpScript {
+    email_verifier.testkit.SmtpScript {
+        ehlo: email_verifier.testkit.EHLO_STARTTLS,
+        starttls: "220 2.0.0 Ready to start TLS",
+        rcpt: [email_verifier.testkit.rule("user@example.test", "250 2.1.5 OK")],
+    }
+}
+
+test "STARTTLS shows up as an EHLO keyword in any case" {
+    assert offers_starttls(reply_of("250-mx.example hello\r\n250-STARTTLS\r\n250 8BITMIME\r\n"))
+    assert offers_starttls(reply_of("250-mx.example\r\n250 starttls\r\n"))
+    assert !offers_starttls(reply_of("250-mx.example hello\r\n250-SIZE 100\r\n250 8BITMIME\r\n"))
+    assert !offers_starttls(reply_of("250-mx.example\r\n250 STARTTLSX\r\n"))
+    assert !offers_starttls(reply_of("502 STARTTLS\r\n"))
+}
+
+test "multi-line replies split across reads" {
+    let r = Reader.new()
+    r.feed(std.bytes.of_str("250-mx.example hello\r\n25").view_of())
+    assert r.next()? is .None
+    r.feed(std.bytes.of_str("0-SIZE 100\r\n250 8BITMIME\r\n").view_of())
+    let got = r.next()?
+    assert got == .Some(Reply { code: 250, enhanced: "", text: "mx.example hello SIZE 100 8BITMIME" })
+    assert r.next()? is .None
+}
+
+test "pipelined replies come out one at a time, in order" {
+    let r = Reader.new()
+    r.feed(std.bytes.of_str("250 2.1.0 ok\r\n550 5.1.1 nope\n").view_of())
+    assert r.next()? == .Some(Reply { code: 250, enhanced: "2.1.0", text: "ok" })
+    assert r.next()? == .Some(Reply { code: 550, enhanced: "5.1.1", text: "nope" })
+}
+
+test "enhanced codes only count when their class matches the reply" {
+    assert reply_of("550 5.1.1 <a@b.c>: Recipient address rejected\r\n") == Reply { code: 550, enhanced: "5.1.1", text: "<a@b.c>: Recipient address rejected" }
+    assert reply_of("550 2.1.5 odd\r\n") == Reply { code: 550, enhanced: "", text: "2.1.5 odd" }
+    assert reply_of("451 4.7.1\r\n") == Reply { code: 451, enhanced: "4.7.1", text: "" }
+    assert reply_of("250\r\n") == Reply { code: 250, enhanced: "", text: "" }
+    assert reply_of("550 5.1.10 RESOLVER.ADR.RecipientNotFound\r\n").enhanced == "5.1.10"
+}
+
+test "summary puts the parts back together" {
+    assert reply_of("550 5.1.1 no such user\r\n").summary() == "550 5.1.1 no such user"
+    assert reply_of("250 ok\r\n").summary() == "250 ok"
+}
+
+test "non-SMTP lines are refused" {
+    assert is_bad("hello there\r\n")
+    assert is_bad("2x0 nope\r\n")
+    assert is_bad("250_bad separator\r\n")
+    assert is_bad("999 out of range\r\n")
+    // A continuation line must keep the first line's code.
+    assert is_bad("250-first\r\n251 second\r\n")
+    assert is_bad(std.text.repeat("x", MAX_LINE + 1))
+}
+
+test "RCPT replies map to mailbox states" {
+    assert classify_rcpt(reply_of("250 2.1.5 OK\r\n")) == .Accepted
+    assert classify_rcpt(reply_of("251 forwarding\r\n")) == .Accepted
+    assert classify_rcpt(reply_of("550 5.1.1 no such user\r\n")) == .Rejected
+    assert classify_rcpt(reply_of("550 mailbox unavailable\r\n")) == .Rejected
+    assert classify_rcpt(reply_of("553 5.1.3 bad address\r\n")) == .Rejected
+    assert classify_rcpt(reply_of("550 5.7.1 Client host blocked using zen.spamhaus.org\r\n")) == .Blocked
+    assert classify_rcpt(reply_of("554 Transaction failed\r\n")) == .Blocked
+    assert classify_rcpt(reply_of("554 5.1.1 unknown user\r\n")) == .Rejected
+    assert classify_rcpt(reply_of("450 4.2.0 Recipient address rejected: Greylisted, see https://postgrey.schweikert.ch/\r\n")) == .Greylisted
+    assert classify_rcpt(reply_of("451 4.7.1 Please try again later (graylisting)\r\n")) == .Greylisted
+    assert classify_rcpt(reply_of("452 4.3.1 Insufficient system storage\r\n")) == .TempFailure
+    assert classify_rcpt(reply_of("252 2.1.5 Cannot VRFY user, but will accept message\r\n")) == .Blocked
+}
+
+test "an accepted address with a rejected decoy is not catch-all, and DATA is never sent" {
+    provide { std.sys.Host, std.tasks.Tasks = std.tasks.PoolTasks } {
+        let script = email_verifier.testkit.SmtpScript { rcpt: [email_verifier.testkit.rule("user@example.test", "250 2.1.5 Recipient OK")] }
+        let (p, seen) = probe_fake(script, 3000)?
+        assert p.mailbox == .Accepted
+        assert p.catch_all == .No
+        assert p.host == "mx.example.test"
+        assert p.reply is .Some(r) && r.summary() == "250 2.1.5 Recipient OK"
+        // The server didn't offer STARTTLS, so the probe went on in the clear and says so.
+        assert p.tls == .NotOffered
+        assert seen == ["EHLO verifier.test", "MAIL FROM:<>", "RCPT TO:<user@example.test>", "RCPT TO:<decoy-123@example.test>", "QUIT"]
+    }
+}
+
+test "a server that accepts the decoy too is catch-all" {
+    provide { std.sys.Host, std.tasks.Tasks = std.tasks.PoolTasks } {
+        let script = email_verifier.testkit.SmtpScript { rcpt_default: "250 OK" }
+        let (p, _) = probe_fake(script, 3000)?
+        assert p.mailbox == .Accepted
+        assert p.catch_all == .Yes
+    }
+}
+
+test "a rejected address skips the catch-all check" {
+    provide { std.sys.Host, std.tasks.Tasks = std.tasks.PoolTasks } {
+        let (p, seen) = probe_fake(email_verifier.testkit.SmtpScript {}, 3000)?
+        assert p.mailbox == .Rejected
+        assert p.catch_all == .NotChecked
+        assert seen.len() == 4
+        assert seen[2] == "RCPT TO:<user@example.test>"
+        assert seen[3] == "QUIT"
+    }
+}
+
+test "greylisting is reported as greylisted" {
+    provide { std.sys.Host, std.tasks.Tasks = std.tasks.PoolTasks } {
+        let script = email_verifier.testkit.SmtpScript { rcpt_default: "450 4.2.0 <user@example.test>: Recipient address rejected: Greylisted for 5 minutes" }
+        let (p, _) = probe_fake(script, 3000)?
+        assert p.mailbox == .Greylisted
+        assert p.catch_all == .NotChecked
+    }
+}
+
+test "falls back to HELO when EHLO is refused, and sends the configured sender" {
+    provide { std.sys.Host, std.tasks.Tasks = std.tasks.PoolTasks } {
+        let (raw, port) = email_verifier.testkit.tcp_listen_local(0)?
+        let script = email_verifier.testkit.SmtpScript { ehlo: "502 5.5.1 EHLO not supported", rcpt_default: "250 OK" }
+        let (p, seen) = scope {
+            let server = fork { email_verifier.testkit.serve_smtp_once(raw, script) }
+            let o = Options { port, helo: "verifier.test", mail_from: "probe@verifier.test", timeout_ms: 3000, check_catch_all: false }
+            let p = probe(o, [local_target("mx.example.test", "127.0.0.1")], "user@example.test", "decoy@example.test")
+            (p, std.tasks.Task.join_ok(move server))
+        }
+        assert p.mailbox == .Accepted
+        assert p.catch_all == .NotChecked
+        assert seen == ["EHLO verifier.test", "HELO verifier.test", "MAIL FROM:<probe@verifier.test>", "RCPT TO:<user@example.test>", "QUIT"]
+    }
+}
+
+test "nobody listening is unreachable, with the reason per attempt" {
+    provide { std.sys.Host } {
+        let port = email_verifier.testkit.closed_port()?
+        let p = probe(opts(port, 2000), [local_target("mx.example.test", "127.0.0.1")], "user@example.test", "d@example.test")
+        assert p.mailbox == .Unreachable
+        assert p.attempts.len() == 1
+        assert p.attempts[0].outcome == "connection refused"
+        assert p.attempts[0].ip == "127.0.0.1:$port"
+    }
+}
+
+test "a server that never greets times out as unreachable" {
+    provide { std.sys.Host, std.tasks.Tasks = std.tasks.PoolTasks } {
+        let (p, _) = probe_fake(email_verifier.testkit.SmtpScript { silent: true }, 300)?
+        assert p.mailbox == .Unreachable
+        assert p.attempts[0].outcome == "no reply to the greeting in time"
+    }
+}
+
+test "a server that talks garbage is a protocol error" {
+    provide { std.sys.Host, std.tasks.Tasks = std.tasks.PoolTasks } {
+        let (p, _) = probe_fake(email_verifier.testkit.SmtpScript { greeting: "SSH-2.0-OpenSSH_9.6" }, 3000)?
+        assert p.mailbox == .ProtocolError
+        assert p.attempts[0].outcome.starts_with("the reply to the greeting isn't SMTP")
+    }
+}
+
+test "a refusing first MX moves on to the next one" {
+    provide { std.sys.Host, std.tasks.Tasks = std.tasks.PoolTasks } {
+        // Both servers share a port on two loopback addresses, since the port is per probe.
+        let (raw1, port) = email_verifier.testkit.tcp_listen_on("127.0.0.1", 0)?
+        let (raw2, _) = email_verifier.testkit.tcp_listen_on("127.0.0.2", port)?
+        let refusing = email_verifier.testkit.SmtpScript { greeting: "554 5.7.1 mx1.example.test refuses your IP" }
+        let accepting = email_verifier.testkit.SmtpScript { rcpt_default: "250 OK" }
+        let p = scope {
+            let s1 = fork { email_verifier.testkit.serve_smtp_once(raw1, refusing) }
+            let s2 = fork { email_verifier.testkit.serve_smtp_once(raw2, accepting) }
+            let targets = [local_target("mx1.example.test", "127.0.0.1"), local_target("mx2.example.test", "127.0.0.2")]
+            let p = probe(opts(port, 3000), targets, "user@example.test", "d@example.test")
+            let _ = std.tasks.Task.join_ok(move s1)
+            let _ = std.tasks.Task.join_ok(move s2)
+            p
+        }
+        assert p.mailbox == .Accepted
+        assert p.host == "mx2.example.test"
+        assert p.attempts.len() == 2
+        assert p.attempts[0].outcome == "greeting: 554 5.7.1 mx1.example.test refuses your IP"
+    }
+}
+
+test "when every MX refuses the session the probe is blocked" {
+    provide { std.sys.Host, std.tasks.Tasks = std.tasks.PoolTasks } {
+        let (p, _) = probe_fake(email_verifier.testkit.SmtpScript { mail: "553 5.7.1 Sender rejected" }, 3000)?
+        assert p.mailbox == .Blocked
+        assert p.reply is .Some(r) && r.code == 553
+    }
+}
+
+test "STARTTLS when offered: TLS before MAIL FROM, then EHLO again" {
+    provide { std.sys.Host, std.tasks.Tasks = std.tasks.PoolTasks } {
+        let (p, seen) = probe_tls(starttls_script(), tls_opts(), "mx.example.test", 1)?
+        assert p.tls == .Encrypted
+        assert p.mailbox == .Accepted
+        assert p.catch_all == .No
+        // The fake server reads everything after SEEN_TLS through TLS, so MAIL FROM and both
+        // RCPT TOs went over the encrypted session.
+        assert seen == [
+            "EHLO verifier.test", "STARTTLS", email_verifier.testkit.SEEN_TLS, "EHLO verifier.test",
+            "MAIL FROM:<>", "RCPT TO:<user@example.test>", "RCPT TO:<decoy-123@example.test>", "QUIT",
+        ]
+        assert p.attempts.len() == 1
+    }
+}
+
+test "an untrusted certificate: reconnect and check in the clear, saying STARTTLS failed" {
+    provide { std.sys.Host, std.tasks.Tasks = std.tasks.PoolTasks } {
+        // No roots, so the test CA isn't trusted.
+        let o = Options { port: 0, helo: "verifier.test", timeout_ms: 3000 }
+        let (p, seen) = probe_tls(starttls_script(), o, "mx.example.test", 2)?
+        assert p.tls == .Failed
+        assert p.mailbox == .Accepted
+        assert p.attempts.len() == 2
+        assert p.attempts[0].outcome.starts_with("STARTTLS failed: certificate not trusted")
+        assert p.attempts[0].outcome.ends_with("; retrying without TLS")
+        assert p.attempts[1].outcome == "RCPT TO: 250 2.1.5 OK"
+        assert seen == [
+            "EHLO verifier.test", "STARTTLS", email_verifier.testkit.SEEN_TLS_FAILED,
+            "EHLO verifier.test", "MAIL FROM:<>", "RCPT TO:<user@example.test>", "RCPT TO:<decoy-123@example.test>", "QUIT",
+        ]
+    }
+}
+
+test "a certificate for another name fails STARTTLS too" {
+    provide { std.sys.Host, std.tasks.Tasks = std.tasks.PoolTasks } {
+        // The test CA is trusted, but its certificate names mx.example.test, not this host.
+        let (p, seen) = probe_tls(starttls_script(), tls_opts(), "mx2.example.test", 2)?
+        assert p.tls == .Failed
+        assert p.mailbox == .Accepted
+        assert p.attempts[0].outcome.starts_with("STARTTLS failed: certificate not trusted")
+        assert seen.contains(email_verifier.testkit.SEEN_TLS_FAILED)
+        assert !seen.contains(email_verifier.testkit.SEEN_TLS)
+    }
+}
+
+test "a refused STARTTLS goes on in the clear on the same connection" {
+    provide { std.sys.Host, std.tasks.Tasks = std.tasks.PoolTasks } {
+        let script = starttls_script()
+        script.starttls = "454 4.7.0 TLS not available due to temporary reason"
+        let (p, seen) = probe_tls(script, tls_opts(), "mx.example.test", 1)?
+        assert p.tls == .Refused
+        assert p.mailbox == .Accepted
+        assert seen == ["EHLO verifier.test", "STARTTLS", "MAIL FROM:<>", "RCPT TO:<user@example.test>", "RCPT TO:<decoy-123@example.test>", "QUIT"]
+    }
+}
+
+test "replies sent in the clear after the STARTTLS 220 aren't trusted" {
+    provide { std.sys.Host, std.tasks.Tasks = std.tasks.PoolTasks } {
+        // A man in the middle could append these to be read as if they came over TLS.
+        let script = starttls_script()
+        script.starttls = "220 2.0.0 Ready to start TLS\r\n250 2.1.5 injected"
+        let (p, seen) = probe_tls(script, tls_opts(), "mx.example.test", 2)?
+        assert p.tls == .Failed
+        assert p.attempts[0].outcome == "STARTTLS failed: the server sent more after its STARTTLS reply; retrying without TLS"
+        assert !seen.contains(email_verifier.testkit.SEEN_TLS)
+        assert p.mailbox == .Accepted
+    }
+}

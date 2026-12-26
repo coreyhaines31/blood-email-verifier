@@ -1,0 +1,222 @@
+namespace email_verifier.verify
+
+/// The usual fixture: example.test has one MX, mx.example.test, at 127.0.0.1.
+priv fn example_zone() -> email_verifier.testkit.Zone {
+    email_verifier.testkit.Zone {
+        records: [
+            email_verifier.testkit.mx("example.test", 10, "mx.example.test"),
+            email_verifier.testkit.a("mx.example.test", "127.0.0.1"),
+            email_verifier.testkit.mx("mailinator.com", 10, "mx.example.test"),
+            email_verifier.testkit.a("implicit.test", "127.0.0.1"),
+            email_verifier.testkit.mx("nomail.test", 0, ""),
+        ],
+        nxdomain: ["gone.test"],
+        servfail: ["broken.test"],
+    }
+}
+
+priv struct Run {
+    report: Report,
+    /// The commands the fake SMTP server received.
+    smtp_seen: Vec<str>,
+}
+
+/// Checks `address` against the fake nameserver serving `zone` and a fake SMTP server running
+/// `script`. With `smtp_port_override`, the probe uses that port instead of the fake server's.
+priv fn run(zone: email_verifier.testkit.Zone, script: email_verifier.testkit.SmtpScript, address: str, probe_smtp: bool, smtp_port_override: Option<u16>) -> Run needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, std.tasks.Tasks } fails { std.sys.IoError } {
+    let (dns_raw, dns_port) = email_verifier.testkit.udp_bind_local()?
+    let (smtp_raw, smtp_port) = email_verifier.testkit.tcp_listen_local(0)?
+    scope {
+        let dns = fork { email_verifier.testkit.serve_dns_udp(dns_raw, zone) }
+        let smtp = fork { email_verifier.testkit.serve_smtp_once(smtp_raw, script) }
+        let opts = Options {
+            dns: email_verifier.resolver.Options { server: std.sys.SocketAddr.localhost(dns_port), timeout_ms: 2000, attempts: 1 },
+            smtp: email_verifier.smtp.Options { port: smtp_port_override ?? smtp_port, helo: "verifier.test", timeout_ms: 2000, roots: email_verifier.testkit.test_roots() },
+            probe_smtp,
+        }
+        let report = check(opts, address, "decoy-abc")
+        email_verifier.testkit.stop_dns(dns_port) ?? ()
+        poke(smtp_port)
+        let _ = std.tasks.Task.join_ok(move dns)
+        Run { report, smtp_seen: std.tasks.Task.join_ok(move smtp) }
+    }
+}
+
+/// Connects to the fake SMTP server and hangs up, so a server nobody used stops waiting.
+priv fn poke(port: u16) needs { std.sys.Net } {
+    let fd = std.sys.Net.connect(std.sys.SocketAddr.localhost(port), .Some(std.os.Timespec { sec: 1, nsec: 0 })) catch {
+        std.sys.IoError { .. } => return,
+    }
+    std.sys.Net.close_quiet(move fd)
+}
+
+priv fn accept_user() -> email_verifier.testkit.SmtpScript {
+    email_verifier.testkit.SmtpScript { rcpt: [email_verifier.testkit.rule("user@example.test", "250 2.1.5 OK")] }
+}
+
+test "an accepted mailbox on a domain that rejects random addresses is deliverable" {
+    provide { std.sys.Host, std.tasks.Tasks = std.tasks.PoolTasks } {
+        let r = run(example_zone(), accept_user(), " User@Example.TEST ", true, .None)?
+        let rep = r.report
+        assert rep.verdict == "deliverable"
+        assert rep.address == "User@example.test"
+        assert rep.syntax.valid
+        assert rep.domain.status == "ok"
+        assert rep.domain.mx_source == "mx"
+        assert rep.domain.mail_servers.len() == 1
+        assert rep.domain.mail_servers[0].host == "mx.example.test"
+        assert rep.domain.mail_servers[0].addresses == ["127.0.0.1"]
+        assert !rep.disposable.disposable
+        assert rep.smtp.mailbox == "accepted"
+        assert rep.smtp.catch_all == "no"
+        assert rep.smtp.server == "mx.example.test"
+        assert rep.smtp.code == .Some(250)
+        assert rep.smtp.enhanced_code == "2.1.5"
+        assert rep.smtp.tls == "not_offered"
+        assert r.smtp_seen == ["EHLO verifier.test", "MAIL FROM:<>", "RCPT TO:<User@example.test>", "RCPT TO:<decoy-abc@example.test>", "QUIT"]
+    }
+}
+
+test "a server that offers STARTTLS is probed over TLS, checked against its MX name" {
+    provide { std.sys.Host, std.tasks.Tasks = std.tasks.PoolTasks } {
+        let script = accept_user()
+        script.ehlo = email_verifier.testkit.EHLO_STARTTLS
+        script.starttls = "220 2.0.0 Ready to start TLS"
+        let r = run(example_zone(), script, "user@example.test", true, .None)?
+        assert r.report.verdict == "deliverable"
+        assert r.report.smtp.tls == "encrypted"
+        assert r.smtp_seen.contains(email_verifier.testkit.SEEN_TLS)
+        assert std.json.encode(r.report).contains(r#""tls":"encrypted""#)
+    }
+}
+
+test "a rejected mailbox is undeliverable" {
+    provide { std.sys.Host, std.tasks.Tasks = std.tasks.PoolTasks } {
+        let r = run(example_zone(), email_verifier.testkit.SmtpScript {}, "nobody@example.test", true, .None)?
+        assert r.report.verdict == "undeliverable"
+        assert r.report.smtp.mailbox == "rejected"
+        assert r.report.reason == "the mail server rejected the address (550 5.1.1 No such user here)"
+    }
+}
+
+test "a catch-all domain is unknown, not deliverable" {
+    provide { std.sys.Host, std.tasks.Tasks = std.tasks.PoolTasks } {
+        let script = email_verifier.testkit.SmtpScript { rcpt_default: "250 OK" }
+        let r = run(example_zone(), script, "anyone@example.test", true, .None)?
+        assert r.report.verdict == "unknown"
+        assert r.report.smtp.mailbox == "accepted"
+        assert r.report.smtp.catch_all == "yes"
+    }
+}
+
+test "greylisting is unknown with a retry hint" {
+    provide { std.sys.Host, std.tasks.Tasks = std.tasks.PoolTasks } {
+        let script = email_verifier.testkit.SmtpScript { rcpt_default: "451 4.7.1 Greylisted, please try again later" }
+        let r = run(example_zone(), script, "user@example.test", true, .None)?
+        assert r.report.verdict == "unknown"
+        assert r.report.smtp.mailbox == "greylisted"
+        assert r.report.reason.contains("try again in a few minutes")
+    }
+}
+
+test "an unreachable mail server is unknown, with the attempt recorded" {
+    provide { std.sys.Host, std.tasks.Tasks = std.tasks.PoolTasks } {
+        let dead = email_verifier.testkit.closed_port()?
+        let r = run(example_zone(), email_verifier.testkit.SmtpScript {}, "user@example.test", true, .Some(dead))?
+        assert r.report.verdict == "unknown"
+        assert r.report.smtp.mailbox == "unreachable"
+        assert r.report.smtp.attempts.len() == 1
+        assert r.report.smtp.attempts[0].outcome == "connection refused"
+        assert r.smtp_seen.is_empty()
+    }
+}
+
+test "a domain that doesn't exist is undeliverable without an SMTP probe" {
+    provide { std.sys.Host, std.tasks.Tasks = std.tasks.PoolTasks } {
+        let r = run(example_zone(), email_verifier.testkit.SmtpScript {}, "user@gone.test", true, .None)?
+        assert r.report.verdict == "undeliverable"
+        assert r.report.domain.status == "not_found"
+        assert r.report.smtp.mailbox == "skipped"
+        // Only the poke reached the server: it never got a command.
+        assert r.smtp_seen.is_empty()
+    }
+}
+
+test "a null MX is undeliverable" {
+    provide { std.sys.Host, std.tasks.Tasks = std.tasks.PoolTasks } {
+        let r = run(example_zone(), email_verifier.testkit.SmtpScript {}, "user@nomail.test", true, .None)?
+        assert r.report.verdict == "undeliverable"
+        assert r.report.domain.status == "null_mx"
+    }
+}
+
+test "a domain without MX records is probed at its own address" {
+    provide { std.sys.Host, std.tasks.Tasks = std.tasks.PoolTasks } {
+        let script = email_verifier.testkit.SmtpScript { rcpt: [email_verifier.testkit.rule("user@implicit.test", "250 OK")] }
+        let r = run(example_zone(), script, "user@implicit.test", true, .None)?
+        assert r.report.domain.mx_source == "implicit"
+        assert r.report.domain.mail_servers[0].host == "implicit.test"
+        assert r.report.domain.mail_servers[0].preference == 0
+        assert r.report.verdict == "deliverable"
+    }
+}
+
+test "a disposable domain is risky even when the mailbox is accepted" {
+    provide { std.sys.Host, std.tasks.Tasks = std.tasks.PoolTasks } {
+        let script = email_verifier.testkit.SmtpScript { rcpt: [email_verifier.testkit.rule("temp@mailinator.com", "250 OK")] }
+        let r = run(example_zone(), script, "temp@mailinator.com", true, .None)?
+        assert r.report.disposable.disposable
+        assert r.report.disposable.matched == "mailinator.com"
+        assert r.report.smtp.catch_all == "no"
+        assert r.report.verdict == "risky"
+        assert r.report.reason.starts_with("disposable domain (matches mailinator.com); ")
+    }
+}
+
+test "a disposable domain that rejects the mailbox stays undeliverable" {
+    provide { std.sys.Host, std.tasks.Tasks = std.tasks.PoolTasks } {
+        let r = run(example_zone(), email_verifier.testkit.SmtpScript {}, "temp@mailinator.com", true, .None)?
+        assert r.report.disposable.disposable
+        assert r.report.verdict == "undeliverable"
+    }
+}
+
+test "a DNS failure is unknown, not undeliverable" {
+    provide { std.sys.Host, std.tasks.Tasks = std.tasks.PoolTasks } {
+        let r = run(example_zone(), email_verifier.testkit.SmtpScript {}, "user@broken.test", true, .None)?
+        assert r.report.verdict == "unknown"
+        assert r.report.domain.status == "dns_error"
+        assert r.report.domain.error == "the nameserver couldn't answer (SERVFAIL)"
+    }
+}
+
+test "without the SMTP probe a good domain is unknown and no server is contacted" {
+    provide { std.sys.Host, std.tasks.Tasks = std.tasks.PoolTasks } {
+        let r = run(example_zone(), accept_user(), "user@example.test", false, .None)?
+        assert r.report.verdict == "unknown"
+        assert r.report.domain.mail_servers[0].addresses == ["127.0.0.1"]
+        assert r.report.smtp.mailbox == "skipped"
+        assert r.smtp_seen.is_empty()
+    }
+}
+
+test "bad syntax stops before the network, and the JSON shape is stable" {
+    provide { std.sys.Host, std.tasks.Tasks = std.tasks.PoolTasks } {
+        let r = run(example_zone(), email_verifier.testkit.SmtpScript {}, "not-an-address", true, .None)?
+        assert r.report.verdict == "undeliverable"
+        assert r.smtp_seen.is_empty()
+        let want = r#"{"address":"not-an-address","verdict":"undeliverable","reason":"invalid syntax: the address has no @","syntax":{"valid":false,"local":"","domain":"","reason":"the address has no @"},"domain":{"status":"skipped","mx_source":"","mail_servers":[],"error":""},"disposable":{"disposable":false,"matched":""},"smtp":{"mailbox":"skipped","catch_all":"not_checked","tls":"not_checked","server":"","code":null,"enhanced_code":"","reply":"","attempts":[]}}"#
+        assert std.json.encode(r.report) == want
+    }
+}
+
+test "the decoy is random and looks like a plain local part" {
+    provide { std.sys.Host } {
+        let a = random_decoy()
+        let b = random_decoy()
+        assert a != b
+        assert a.starts_with("verify-probe-")
+        assert a.len() == 25
+        assert email_verifier.address.parse("$a@example.com")?.local == a
+    }
+}

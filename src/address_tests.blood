@@ -1,0 +1,88 @@
+namespace email_verifier.address
+
+priv fn problem_of(s: str) -> Option<Problem> {
+    try {
+        let _ = parse(s)?
+        .None
+    } catch {
+        p => .Some(p),
+    }
+}
+
+test "splits at the last @, lowercases only the domain" {
+    let p = parse("  First.Last+Tag@Mail.Example.CO.uk ")?
+    assert p.local == "First.Last+Tag"
+    assert p.domain == "mail.example.co.uk"
+}
+
+test "a second @ belongs to the local part, which refuses it" {
+    // Splitting at the first @ instead would blame the domain.
+    assert problem_of("a@b@example.com") == .Some(.BadLocalChar)
+}
+
+test "accepts the atext specials" {
+    let p = parse(r"o'brien!#$%&*/=?^_`{|}~-x@example.com")?
+    assert p.local == r"o'brien!#$%&*/=?^_`{|}~-x"
+}
+
+test "local part length limit is 64" {
+    let local64 = std.text.repeat("a", 64)
+    assert parse("${local64}@example.com")?.local.len() == 64
+    let local65 = std.text.repeat("a", 65)
+    assert problem_of("${local65}@example.com") == .Some(.LocalTooLong)
+}
+
+test "label length limit is 63" {
+    let l63 = std.text.repeat("b", 63)
+    assert parse("x@${l63}.com")?.domain.len() == 67
+    let l64 = std.text.repeat("b", 64)
+    assert problem_of("x@${l64}.com") == .Some(.LabelTooLong)
+}
+
+test "whole address limit is 254" {
+    // 64 + 1 + 189 = 254 characters, with labels under 63.
+    let domain189 = "${std.text.repeat("c", 60)}.${std.text.repeat("d", 60)}.${std.text.repeat("e", 63)}.com"
+    assert domain189.len() == 189
+    let local = std.text.repeat("a", 64)
+    assert parse("${local}@${domain189}")?.domain == domain189
+    assert problem_of("${local}@x${domain189}") == .Some(.TooLong)
+}
+
+test "dot rules in the local part" {
+    assert problem_of("a..b@example.com") == .Some(.BadLocalDots)
+    assert problem_of(".a@example.com") == .Some(.BadLocalDots)
+    assert problem_of("a.@example.com") == .Some(.BadLocalDots)
+    assert parse("a.b.c@example.com")?.local == "a.b.c"
+}
+
+test "domain label rules" {
+    assert problem_of("a@-example.com") == .Some(.BadHyphen)
+    assert problem_of("a@example-.com") == .Some(.BadHyphen)
+    assert parse("a@xn--bcher-kva.example")?.domain == "xn--bcher-kva.example"
+    assert problem_of("a@exa_mple.com") == .Some(.BadDomainChar)
+    assert problem_of("a@example..com") == .Some(.EmptyLabel)
+    assert problem_of("a@example.com.") == .Some(.EmptyLabel)
+    assert problem_of("a@localhost") == .Some(.SingleLabel)
+    assert problem_of("a@192.168.0.1") == .Some(.NumericTld)
+    assert parse("a@1password.com")?.domain == "1password.com"
+}
+
+test "each missing piece has its own reason" {
+    assert problem_of("") == .Some(.Empty)
+    assert problem_of("   ") == .Some(.Empty)
+    assert problem_of("example.com") == .Some(.MissingAt)
+    assert problem_of("@example.com") == .Some(.EmptyLocal)
+    assert problem_of("a@") == .Some(.EmptyDomain)
+}
+
+test "unsupported forms say so" {
+    assert problem_of("\"john doe\"@example.com") == .Some(.QuotedLocal)
+    assert problem_of("a@[192.0.2.1]") == .Some(.IpLiteral)
+    assert problem_of("jos\u{e9}@example.com") == .Some(.NonAscii)
+}
+
+test "whitespace and control characters inside are refused" {
+    assert problem_of("a b@example.com") == .Some(.BadLocalChar)
+    assert problem_of("a\r\nRCPT@example.com") == .Some(.BadLocalChar)
+    assert problem_of("a@exa mple.com") == .Some(.BadDomainChar)
+}

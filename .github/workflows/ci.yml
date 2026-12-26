@@ -1,0 +1,33 @@
+name: CI
+
+on:
+  push:
+  pull_request:
+
+permissions:
+  contents: read
+
+jobs:
+  test:
+    runs-on: ubuntu-24.04
+    env:
+      BLOOD_CC: clang-18
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Install the Blood toolchain pinned in package.blood
+        run: |
+          ver=$(sed -n 's/^ *toolchain: "\(.*\)"/\1/p' package.blood)
+          echo "Blood $ver"
+          curl -fsSLO "https://raw.githubusercontent.com/anomalyco/blood/v$ver/tools/install/install.sh"
+          sh install.sh --version "$ver"
+          echo "$HOME/.blood/bin" >> "$GITHUB_PATH"
+
+      - run: blood --version
+      - name: Fetch the locked dependencies
+        run: blood pkg fetch
+      - run: blood check
+      - run: blood lint
+      - run: blood test
+      - run: blood build email_verifier.main -o email-verifier
+      - run: sh tests/cli_smoke.sh ./email-verifier

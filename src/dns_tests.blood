@@ -1,0 +1,114 @@
+namespace email_verifier.dns
+
+priv fn malformed_at(msg: [u8]) -> Option<u64> {
+    try {
+        let _ = parse(msg)?
+        .None
+    } catch {
+        Malformed { at } => .Some(at),
+    }
+}
+
+test "query bytes for an MX lookup" {
+    let q = query(0x1234, "a.bc", TYPE_MX)
+    let want: Vec<u8> = [
+        0x12, 0x34, 0x01, 0x00, 0x00, 0x01, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00,
+        1, 'a', 2, 'b', 'c', 0,
+        0x00, 0x0f, 0x00, 0x01,
+    ]
+    assert q == want
+}
+
+test "a trailing dot doesn't add an empty label" {
+    assert query(1, "a.bc.", TYPE_A) == query(1, "a.bc", TYPE_A)
+}
+
+// A response to "MX example.com" with two answers. The first answer's owner is a pointer to
+// the question name (offset 12); its exchange is "mx1" plus a pointer to "example.com". The
+// second exchange is written in full, in capitals.
+priv fn mx_response() -> Vec<u8> {
+    [
+        0xbe, 0xef, 0x81, 0x80, 0x00, 0x01, 0x00, 0x02, 0x00, 0x00, 0x00, 0x00,
+        // question at 12: example.com MX IN
+        7, 'e', 'x', 'a', 'm', 'p', 'l', 'e', 3, 'c', 'o', 'm', 0, 0x00, 0x0f, 0x00, 0x01,
+        // answer 1: owner -> 12, MX IN, ttl 300, rdlength 8, preference 20, "mx1" -> 12
+        0xc0, 0x0c, 0x00, 0x0f, 0x00, 0x01, 0x00, 0x00, 0x01, 0x2c, 0x00, 0x08,
+        0x00, 0x14, 3, 'm', 'x', '1', 0xc0, 0x0c,
+        // answer 2: owner -> 12, MX IN, ttl 300, rdlength 19, preference 10, "MX0.EXAMPLE.NET"
+        0xc0, 0x0c, 0x00, 0x0f, 0x00, 0x01, 0x00, 0x00, 0x01, 0x2c, 0x00, 0x13,
+        0x00, 0x0a, 3, 'M', 'X', '0', 7, 'E', 'X', 'A', 'M', 'P', 'L', 'E', 3, 'N', 'E', 'T', 0,
+    ]
+}
+
+test "reads MX answers through compression pointers" {
+    let m = parse(mx_response())?
+    assert m.id == 0xbeef
+    assert m.is_response
+    assert !m.truncated
+    assert m.rcode == RCODE_NOERROR
+    assert m.question_name == "example.com"
+    assert m.question_type == TYPE_MX
+    assert m.mx.len() == 2
+    assert m.mx[0] == Mx { preference: 20, host: "mx1.example.com" }
+    assert m.mx[1] == Mx { preference: 10, host: "mx0.example.net" }
+}
+
+test "reads A and AAAA answers and skips others" {
+    let msg: Vec<u8> = [
+        0x00, 0x07, 0x81, 0x80, 0x00, 0x01, 0x00, 0x03, 0x00, 0x00, 0x00, 0x00,
+        2, 'm', 'x', 1, 'x', 0, 0x00, 0x01, 0x00, 0x01,
+        // CNAME (skipped): owner -> 12, rdlength 2, pointer -> 12
+        0xc0, 0x0c, 0x00, 0x05, 0x00, 0x01, 0x00, 0x00, 0x00, 0x3c, 0x00, 0x02, 0xc0, 0x0c,
+        // A 192.0.2.7
+        0xc0, 0x0c, 0x00, 0x01, 0x00, 0x01, 0x00, 0x00, 0x00, 0x3c, 0x00, 0x04, 192, 0, 2, 7,
+        // AAAA 2001:db8::1
+        0xc0, 0x0c, 0x00, 0x1c, 0x00, 0x01, 0x00, 0x00, 0x00, 0x3c, 0x00, 0x10,
+        0x20, 0x01, 0x0d, 0xb8, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 1,
+    ]
+    let m = parse(msg)?
+    assert m.mx.len() == 0
+    assert m.ipv4.len() == 1
+    assert m.ipv4[0].text() == "192.0.2.7"
+    assert m.ipv6.len() == 1
+    assert m.ipv6[0].text() == "2001:db8::1"
+}
+
+test "reads the TC bit and the response code" {
+    let msg: Vec<u8> = [0x00, 0x01, 0x83, 0x83, 0, 0, 0, 0, 0, 0, 0, 0]
+    let m = parse(msg)?
+    assert m.truncated
+    assert m.rcode == RCODE_NXDOMAIN
+}
+
+test "the null MX's root exchange reads as an empty name" {
+    let msg: Vec<u8> = [
+        0x00, 0x01, 0x81, 0x80, 0x00, 0x01, 0x00, 0x01, 0x00, 0x00, 0x00, 0x00,
+        1, 'n', 2, 'i', 'l', 0, 0x00, 0x0f, 0x00, 0x01,
+        0xc0, 0x0c, 0x00, 0x0f, 0x00, 0x01, 0x00, 0x00, 0x00, 0x3c, 0x00, 0x03, 0x00, 0x00, 0x00,
+    ]
+    let m = parse(msg)?
+    assert m.mx.len() == 1
+    assert m.mx[0] == Mx { preference: 0, host: "" }
+}
+
+test "a pointer loop fails instead of spinning" {
+    // The question name at 12 points at itself.
+    let msg: Vec<u8> = [0x00, 0x01, 0x81, 0x80, 0x00, 0x01, 0, 0, 0, 0, 0, 0, 0xc0, 0x0c, 0x00, 0x0f, 0x00, 0x01]
+    assert malformed_at(msg) == .Some(12)
+}
+
+test "cut-short messages fail with where they stopped" {
+    let full = mx_response()
+    assert malformed_at(full[0..11]) == .Some(11)
+    // Cut inside the second answer's rdata.
+    assert malformed_at(full[0..full.len() - 3]) == .Some(61)
+    // Cut inside the question name.
+    assert malformed_at(full[0..16]) == .Some(12)
+}
+
+test "reserved label types and control bytes are refused" {
+    let reserved: Vec<u8> = [0x00, 0x01, 0x81, 0x80, 0x00, 0x01, 0, 0, 0, 0, 0, 0, 0x41, 'a', 0]
+    assert malformed_at(reserved) == .Some(12)
+    let control: Vec<u8> = [0x00, 0x01, 0x81, 0x80, 0x00, 0x01, 0, 0, 0, 0, 0, 0, 2, 'a', '\n', 0]
+    assert malformed_at(control) == .Some(14)
+}

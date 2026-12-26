@@ -1,0 +1,8 @@
+Package {
+    name: "email_verifier"
+    version: "0.1.0"
+    entry: "email_verifier.main"
+    toolchain: "0.0.23"
+    src: "src"
+    deps: [Dep { name: "tls", source: .Blood, caps: [.Fs] }, Dep { name: "tls.io", source: .Blood, caps: [.Fs, .Net] }]
+}
