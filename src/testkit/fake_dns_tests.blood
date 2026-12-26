@@ -1,0 +1,160 @@
+/// A fake nameserver for tests. It answers from a `Zone` on a loopback UDP port, and can
+/// serve one TCP connection on the same port for truncation fallback. Tests run it in a
+/// forked task and stop it by sending it the datagram "STOP".
+namespace email_verifier.testkit
+
+/// One record the fake nameserver gives. `name` is lowercase.
+pub struct Rr {
+    pub name: str,
+    pub rtype: u16,
+    pub rdata: Vec<u8>,
+}
+
+/// What the fake nameserver knows. A name in `nxdomain`, `servfail` or `silent` gets that
+/// treatment for every type; a name in `truncate` gets an empty TC=1 answer over UDP and its
+/// records over TCP.
+pub struct Zone {
+    pub records: Vec<Rr> = [],
+    pub nxdomain: Vec<str> = [],
+    pub servfail: Vec<str> = [],
+    pub silent: Vec<str> = [],
+    pub truncate: Vec<str> = [],
+}
+
+pub fn mx(name: str, preference: u16, host: str) -> Rr {
+    let b = std.bytes.Bytes.new()
+    b.push_u16_be(preference)
+    email_verifier.dns.push_name(mut b, host)
+    Rr { name: name.clone(), rtype: email_verifier.dns.TYPE_MX, rdata: std.bytes.Bytes.into_vec(move b) }
+}
+
+pub fn a(name: str, ip: str) -> Rr {
+    let v4 = std.sys.Ipv4Addr.parse(ip) ?? std.sys.Ipv4Addr.UNSPECIFIED
+    let b = std.bytes.Bytes.new()
+    b.push_u32_be(v4.bits())
+    Rr { name: name.clone(), rtype: email_verifier.dns.TYPE_A, rdata: std.bytes.Bytes.into_vec(move b) }
+}
+
+pub fn aaaa(name: str, ip: str) -> Rr {
+    let v6 = std.sys.Ipv6Addr.parse(ip) ?? std.sys.Ipv6Addr { hi: 0, lo: 0 }
+    let b = std.bytes.Bytes.new()
+    b.push_u64_be(v6.hi)
+    b.push_u64_be(v6.lo)
+    Rr { name: name.clone(), rtype: email_verifier.dns.TYPE_AAAA, rdata: std.bytes.Bytes.into_vec(move b) }
+}
+
+/// The reply to `query` from `zone`, or `.None` when the name is silent or the query is
+/// unreadable.
+pub fn answer(zone: view Zone, query: [u8], over_tcp: bool) -> Option<Vec<u8>> {
+    let q = email_verifier.dns.parse(query) catch { email_verifier.dns.Malformed { .. } => return .None }
+    let name = q.question_name
+    if zone.silent.contains(name) { return .None }
+    let rcode: u16 = if zone.nxdomain.contains(name) {
+        3
+    } else if zone.servfail.contains(name) {
+        2
+    } else {
+        0
+    }
+    let tc = !over_tcp && zone.truncate.contains(name)
+    let count: u16 = 0
+    if rcode == 0 && !tc {
+        for rr in zone.records.view_of() {
+            if rr.name == name && rr.rtype == q.question_type { count += 1 }
+        }
+    }
+    let b = std.bytes.Bytes.new()
+    b.push_u16_be(q.id)
+    b.push_u16_be(0x8180 | rcode | (if tc { 0x0200 } else { 0 }))
+    b.push_u16_be(1)
+    b.push_u16_be(count)
+    b.push_u16_be(0)
+    b.push_u16_be(0)
+    email_verifier.dns.push_name(mut b, name)
+    b.push_u16_be(q.question_type)
+    b.push_u16_be(email_verifier.dns.CLASS_IN)
+    if count > 0 {
+        for rr in zone.records.view_of() {
+            if rr.name != name || rr.rtype != q.question_type { continue }
+            email_verifier.dns.push_name(mut b, rr.name)
+            b.push_u16_be(rr.rtype)
+            b.push_u16_be(email_verifier.dns.CLASS_IN)
+            b.push_u32_be(60)
+            b.push_u16_be(rr.rdata.len().to_u16())
+            b.push_bytes(rr.rdata)
+        }
+    }
+    .Some(std.bytes.Bytes.into_vec(move b))
+}
+
+/// A UDP socket bound to an ephemeral loopback port, as a raw descriptor for `fork`.
+pub fn udp_bind_local() -> (i32, u16) needs { std.sys.Net } fails { std.sys.IoError } {
+    let fd = std.sys.Net.socket(.V4, .Datagram)?
+    errdefer std.sys.Net.close_quiet(move fd)
+    std.sys.Net.bind(fd, std.sys.SocketAddr.localhost(0))?
+    let port = std.sys.Net.local_port(fd)?
+    (std.os.into_raw(move fd), port)
+}
+
+/// A TCP listener on loopback `port` (0 picks one), as a raw descriptor for `fork`.
+pub fn tcp_listen_local(port: u16) -> (i32, u16) needs { std.sys.Net } fails { std.sys.IoError } {
+    let fd = std.sys.Net.listen(std.sys.SocketAddr.localhost(port), std.sys.ListenOptions { backlog: 8 })?
+    errdefer std.sys.Net.close_quiet(move fd)
+    let got = std.sys.Net.local_port(fd)?
+    (std.os.into_raw(move fd), got)
+}
+
+/// Answers queries on the UDP socket `raw` until it receives "STOP" or sits idle for 10
+/// seconds. Returns how many queries it answered.
+pub fn serve_dns_udp(raw: i32, zone: view Zone) -> u64 needs { std.sys.Net, std.sys.Poll } {
+    let fd = std.os.from_raw(raw)
+    defer std.sys.Net.close_quiet(move fd)
+    let answered: u64 = 0
+    while true {
+        let ready = email_verifier.netio.wait_readable(fd, 10000) ?? false
+        if !ready { break }
+        let buf = std.bytes.Bytes.with_capacity(1500)
+        let info = std.sys.Net.recv_from(fd, mut buf, 1500) catch { std.sys.IoError { .. } => break }
+        if buf.view_of() == b"STOP"[..] { break }
+        let .Some(reply) = answer(zone, buf.view_of(), false) else { continue }
+        let _ = std.sys.Net.send_to(fd, info.addr, reply) ?? 0
+        answered += 1
+    }
+    answered
+}
+
+/// Accepts one TCP connection on `raw` and answers one framed query. Returns whether it did.
+pub fn serve_dns_tcp_once(raw: i32, zone: view Zone) -> bool needs { std.sys.Net, std.sys.Poll } {
+    let listener = std.os.from_raw(raw)
+    defer std.sys.Net.close_quiet(move listener)
+    try {
+        if !email_verifier.netio.wait_readable(listener, 10000)? { return false }
+        let conn = std.sys.Net.accept(listener)?
+        defer std.sys.Net.close_quiet(move conn)
+        let buf = std.bytes.Bytes.new()
+        let want: u64 = 2
+        while buf.len() < want {
+            if !email_verifier.netio.wait_readable(conn, 5000)? { return false }
+            if std.sys.Net.recv_upto(conn, mut buf, want - buf.len())? == 0 { return false }
+            if want == 2 && buf.len() == 2 {
+                let v = buf.view_of()
+                want = 2 + ((v[0].to_u64() << 8) | v[1].to_u64())
+            }
+        }
+        let .Some(reply) = answer(zone, buf.view_of()[2..], true) else { return false }
+        let framed = std.bytes.Bytes.new()
+        framed.push_u16_be(reply.len().to_u16())
+        framed.push_bytes(reply)
+        std.sys.Net.send(conn, framed.view_of())?
+        true
+    } catch {
+        std.sys.IoError { .. } => false,
+    }
+}
+
+/// Tells the fake nameserver on `port` to stop.
+pub fn stop_dns(port: u16) needs { std.sys.Net } fails { std.sys.IoError } {
+    let fd = std.sys.Net.socket(.V4, .Datagram)?
+    defer std.sys.Net.close_quiet(move fd)
+    let _ = std.sys.Net.send_to(fd, std.sys.SocketAddr.localhost(port), b"STOP"[..])?
+}

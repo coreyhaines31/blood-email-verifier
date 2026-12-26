@@ -1,0 +1,44 @@
+/// Socket helpers shared by the DNS and SMTP clients: connect and read with time limits, and
+/// describe socket errors in words.
+namespace email_verifier.netio
+
+/// Opens a TCP connection to `addr`, giving up after `timeout_ms`.
+pub fn connect(addr: std.sys.SocketAddr, timeout_ms: u64) -> std.os.Fd needs { std.sys.Net } fails { std.sys.IoError } {
+    let ms = timeout_ms.to_i64()
+    std.sys.Net.connect(addr, .Some(std.os.Timespec { sec: ms / 1000, nsec: (ms % 1000) * 1000000 }))?
+}
+
+/// Whether `fd` has bytes to read (or has reached its end) within `timeout_ms`.
+pub fn wait_readable(fd: view std.os.Fd, timeout_ms: u64) -> bool needs { std.sys.Poll } fails { std.sys.IoError } {
+    let p = std.sys.Poll.open()?
+    defer std.sys.Poll.close(mut p) ?? ()
+    std.sys.Poll.register_fd(mut p, fd.borrow(), std.sys.Token { raw: 1 }, std.sys.Interest.of(.Readable))?
+    let events: Vec<std.sys.PollEvent> = []
+    std.sys.Poll.wait(mut p, mut events, .Some(timeout_ms * 1000000))? > 0
+}
+
+/// A socket error in words, such as "connection refused".
+pub fn describe(e: std.sys.IoError) -> str {
+    match e.kind {
+        .TimedOut => "timed out",
+        .BrokenPipe => "connection closed by the server",
+        .UnexpectedEof => "connection closed by the server",
+        .Denied => "permission denied",
+        .Other { code } => {
+            if code == std.os.ECONNREFUSED {
+                "connection refused"
+            } else if code == std.os.ETIMEDOUT {
+                "timed out"
+            } else if code == std.os.ECONNRESET {
+                "connection reset by the server"
+            } else if code == std.os.ENETUNREACH {
+                "network unreachable"
+            } else if code == std.os.EHOSTUNREACH {
+                "host unreachable"
+            } else {
+                "socket error (errno $code)"
+            }
+        },
+        k => "socket error (${std.text.show(k)})",
+    }
+}

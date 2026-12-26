@@ -1,0 +1,187 @@
+/// A stub DNS resolver that asks one recursive nameserver over UDP, retries on silence, and
+/// repeats the question over TCP when the answer comes back truncated. `route` turns the
+/// answers into where mail for a domain goes.
+namespace email_verifier.resolver
+
+/// Which nameserver to ask and how patiently.
+@derive(Copy)
+pub struct Options {
+    pub server: std.sys.SocketAddr,
+    /// Per attempt.
+    pub timeout_ms: u64 = 5000,
+    pub attempts: u64 = 2,
+}
+
+/// Why a lookup has no answer. None of these says the domain doesn't exist; that's
+/// `MailRoute.NoDomain`.
+@derive(Show)
+pub enum Failure {
+    Timeout
+    Network { detail: str }
+    BadReply { detail: str }
+    ServerFailure { rcode: u8 }
+}
+
+pub fn Failure.describe(f: Failure) -> str {
+    match f {
+        .Timeout => "the nameserver didn't answer in time",
+        .Network { detail } => "couldn't reach the nameserver: $detail",
+        .BadReply { detail } => "the nameserver's answer was unreadable: $detail",
+        .ServerFailure { rcode } => {
+            let name = if rcode == email_verifier.dns.RCODE_SERVFAIL {
+                "SERVFAIL"
+            } else if rcode == email_verifier.dns.RCODE_REFUSED {
+                "REFUSED"
+            } else {
+                "rcode $rcode"
+            }
+            "the nameserver couldn't answer ($name)"
+        },
+    }
+}
+
+/// Where mail for a domain goes.
+@derive(Show)
+pub enum MailRoute {
+    /// MX records, lowest preference first.
+    Mx { records: Vec<email_verifier.dns.Mx> }
+    /// No MX records, but the domain has an address, so it is its own mail server
+    /// (RFC 5321 section 5.1).
+    Implicit
+    /// The domain publishes a null MX: it accepts no mail (RFC 7505).
+    NullMx
+    /// The domain doesn't exist (NXDOMAIN).
+    NoDomain
+    /// The domain exists but has no MX records and no address.
+    NoMailHosts
+}
+
+/// The first IPv4 `nameserver` in resolv.conf text, on port 53.
+pub fn nameserver_of(conf: str) -> Option<std.sys.SocketAddr> {
+    for line in conf.lines() {
+        let words = line.split_whitespace()
+        if words.len() >= 2 && words[0] == "nameserver" {
+            let ip = std.sys.Ipv4Addr.parse(words[1]) catch { std.Malformed { .. } => continue }
+            return .Some(std.sys.SocketAddr.v4(ip, 53))
+        }
+    }
+    .None
+}
+
+/// The system's nameserver from `/etc/resolv.conf`.
+pub fn system_nameserver() -> Option<std.sys.SocketAddr> needs { std.sys.Fs } {
+    let conf = std.sys.Fs.read_text("/etc/resolv.conf") ?? ""
+    nameserver_of(conf)
+}
+
+/// Asks for `name`'s `qtype` records. Succeeds with the message for NOERROR and NXDOMAIN;
+/// other response codes fail with `ServerFailure`.
+pub fn lookup(opts: Options, name: str, qtype: u16) -> email_verifier.dns.Message needs { std.sys.Net, std.sys.Poll, std.sys.Random } fails { Failure } {
+    let idb = std.sys.Random.bytes(2) ?? [0u8, 0u8]
+    let id = (idb[0].to_u16() << 8) | idb[1].to_u16()
+    let query = email_verifier.dns.query(id, name, qtype)
+    let reply = udp_exchange(opts, query, id)?
+    let m = parse_reply(reply, id)?
+    if m.truncated {
+        let full = tcp_exchange(opts, query)?
+        let mt = parse_reply(full, id)?
+        return checked(move mt)?
+    }
+    checked(move m)?
+}
+
+/// Where mail for `domain` goes.
+pub fn route(opts: Options, domain: str) -> MailRoute needs { std.sys.Net, std.sys.Poll, std.sys.Random } fails { Failure } {
+    let m = lookup(opts, domain, email_verifier.dns.TYPE_MX)?
+    if m.rcode == email_verifier.dns.RCODE_NXDOMAIN { return .NoDomain }
+    if m.mx.len() > 0 {
+        if m.mx.len() == 1 && m.mx[0].host.is_empty() { return .NullMx }
+        let records: Vec<email_verifier.dns.Mx> = []
+        for r in m.mx.view_of() {
+            if !r.host.is_empty() { records.push(email_verifier.dns.Mx { preference: r.preference, host: r.host.clone() }) }
+        }
+        // Stable, so servers with equal preference keep the nameserver's order.
+        records.sort_by { a, b => a.preference.cmp(b.preference) }
+        return .Mx { records }
+    }
+    if addresses(opts, domain)?.len() > 0 { .Implicit } else { .NoMailHosts }
+}
+
+/// `host`'s IPv4 addresses, then its IPv6 addresses.
+pub fn addresses(opts: Options, host: str) -> Vec<std.sys.IpAddr> needs { std.sys.Net, std.sys.Poll, std.sys.Random } fails { Failure } {
+    let out: Vec<std.sys.IpAddr> = []
+    let a = lookup(opts, host, email_verifier.dns.TYPE_A)?
+    for ip in a.ipv4.view_of() { out.push(.V4(ip)) }
+    if a.rcode == email_verifier.dns.RCODE_NXDOMAIN { return out }
+    let aaaa = lookup(opts, host, email_verifier.dns.TYPE_AAAA)?
+    for ip in aaaa.ipv6.view_of() { out.push(.V6(ip)) }
+    out
+}
+
+priv fn checked(move m: email_verifier.dns.Message) -> email_verifier.dns.Message fails { Failure } {
+    if m.rcode != email_verifier.dns.RCODE_NOERROR && m.rcode != email_verifier.dns.RCODE_NXDOMAIN {
+        fail .ServerFailure { rcode: m.rcode }
+    }
+    m
+}
+
+priv fn parse_reply(bytes: [u8], id: u16) -> email_verifier.dns.Message fails { Failure } {
+    let m = email_verifier.dns.parse(bytes) catch {
+        email_verifier.dns.Malformed { at } => fail .BadReply { detail: "malformed at byte $at" },
+    }
+    if !m.is_response || m.id != id { fail .BadReply { detail: "the reply doesn't match the question" } }
+    m
+}
+
+/// Sends `query` and waits for a datagram from the server with the same ID. Stray datagrams
+/// from other addresses or with other IDs are dropped.
+priv fn udp_exchange(opts: Options, query: [u8], id: u16) -> Vec<u8> needs { std.sys.Net, std.sys.Poll } fails { Failure } {
+    let fd = std.sys.Net.socket(opts.server.family(), .Datagram) catch { e => fail network(e) }
+    defer std.sys.Net.close_quiet(move fd)
+    for _ in 0..opts.attempts {
+        let _ = std.sys.Net.send_to(fd, opts.server, query) catch { e => fail network(e) }
+        for _ in 0..16 {
+            let ready = netio_wait(fd, opts.timeout_ms)?
+            if !ready { break }
+            let buf = std.bytes.Bytes.with_capacity(4096)
+            let info = std.sys.Net.recv_from(fd, mut buf, 4096) catch { e => fail network(e) }
+            let bytes = std.bytes.Bytes.into_vec(move buf)
+            if info.addr.text() != opts.server.text() { continue }
+            if bytes.len() < 2 { continue }
+            if ((bytes[0].to_u16() << 8) | bytes[1].to_u16()) != id { continue }
+            return bytes
+        }
+    }
+    fail .Timeout
+}
+
+/// Sends `query` over TCP with its two-byte length prefix and reads one framed reply.
+priv fn tcp_exchange(opts: Options, query: [u8]) -> Vec<u8> needs { std.sys.Net, std.sys.Poll } fails { Failure } {
+    let fd = email_verifier.netio.connect(opts.server, opts.timeout_ms) catch { e => fail network(e) }
+    defer std.sys.Net.close_quiet(move fd)
+    let framed = std.bytes.Bytes.with_capacity(query.len() + 2)
+    framed.push_u16_be(query.len().to_u16())
+    framed.push_bytes(query)
+    std.sys.Net.send(fd, framed.view_of()) catch { e => fail network(e) }
+    let buf = std.bytes.Bytes.new()
+    let want: u64 = 2
+    while buf.len() < want {
+        if !netio_wait(fd, opts.timeout_ms)? { fail .Timeout }
+        let n = std.sys.Net.recv_upto(fd, mut buf, want - buf.len()) catch { e => fail network(e) }
+        if n == 0 { fail .BadReply { detail: "the TCP answer ended early" } }
+        if want == 2 && buf.len() == 2 {
+            let v = buf.view_of()
+            want = 2 + ((v[0].to_u64() << 8) | v[1].to_u64())
+        }
+    }
+    let all = std.bytes.Bytes.into_vec(move buf)
+    all.slice(2, all.len())
+}
+
+priv fn netio_wait(fd: view std.os.Fd, timeout_ms: u64) -> bool needs { std.sys.Poll } fails { Failure } {
+    email_verifier.netio.wait_readable(fd, timeout_ms) catch { e => fail network(e) }
+}
+
+priv fn network(e: std.sys.IoError) -> Failure {
+    .Network { detail: email_verifier.netio.describe(e) }
+}
