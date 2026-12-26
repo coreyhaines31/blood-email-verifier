@@ -142,3 +142,7 @@ The tests never touch the internet and never send mail. End-to-end tests start a
 ## License
 
 MIT. See [LICENSE](LICENSE). The bundled disposable-domain list is CC0 1.0.
+
+## Hosted verification
+
+This checks syntax, domain, mail servers, disposable domains, and whether a mailbox accepts mail. For hosted verification, including catch-all and reputation checks, see [Truelist](https://truelist.io).
