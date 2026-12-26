@@ -1,0 +1,176 @@
+/// The DNS wire format (RFC 1035), as much as an MX lookup needs: build a query and read the
+/// MX, A and AAAA records out of the answer section. Names in answers may use compression
+/// pointers; a pointer loop or a read past the end fails with `Malformed`.
+namespace email_verifier.dns
+
+pub const TYPE_A: u16 = 1
+pub const TYPE_CNAME: u16 = 5
+pub const TYPE_MX: u16 = 15
+pub const TYPE_AAAA: u16 = 28
+pub const CLASS_IN: u16 = 1
+
+pub const RCODE_NOERROR: u8 = 0
+pub const RCODE_SERVFAIL: u8 = 2
+pub const RCODE_NXDOMAIN: u8 = 3
+pub const RCODE_REFUSED: u8 = 5
+
+/// Names longer than this on the wire are refused (RFC 1035 section 2.3.4).
+pub const MAX_NAME: u64 = 255
+/// More compression jumps than this in one name is treated as a loop.
+pub const MAX_JUMPS: u64 = 32
+
+/// One MX record: lower `preference` is tried first.
+@derive(Show, Eq)
+pub struct Mx {
+    pub preference: u16,
+    pub host: str,
+}
+
+/// The parts of a DNS message the verifier reads. Names are lowercase without a trailing dot;
+/// the root name is `""`.
+@derive(Show)
+pub struct Message {
+    pub id: u16,
+    pub is_response: bool,
+    pub truncated: bool,
+    pub rcode: u8,
+    pub question_name: str,
+    pub question_type: u16,
+    pub mx: Vec<Mx>,
+    pub ipv4: Vec<std.sys.Ipv4Addr>,
+    pub ipv6: Vec<std.sys.Ipv6Addr>,
+}
+
+/// The message is cut short or doesn't follow the format. `at` is the byte offset where
+/// reading stopped.
+@derive(Copy, Show, Eq)
+pub struct Malformed {
+    pub at: u64,
+}
+
+/// A recursive query (RD set) for `name` and `qtype` in class IN.
+pub fn query(id: u16, name: str, qtype: u16) -> Vec<u8> {
+    let b = std.bytes.Bytes.with_capacity(64)
+    b.push_u16_be(id)
+    b.push_u16_be(0x0100)
+    b.push_u16_be(1)
+    b.push_u16_be(0)
+    b.push_u16_be(0)
+    b.push_u16_be(0)
+    push_name(mut b, name)
+    b.push_u16_be(qtype)
+    b.push_u16_be(CLASS_IN)
+    std.bytes.Bytes.into_vec(move b)
+}
+
+/// Writes `name` as length-prefixed labels and the closing zero. Empty labels, such as a
+/// trailing dot, are skipped. Labels must be 63 bytes or shorter.
+pub fn push_name(mut out: std.bytes.Bytes, name: str) {
+    for label in name.split(".") {
+        if label.is_empty() { continue }
+        out.push_byte(label.len().to_u8())
+        out.push_str(label)
+    }
+    out.push_byte(0)
+}
+
+/// Reads the header, the first question and every MX, A and AAAA record in the answer section.
+/// Other record types, such as the CNAME a resolver puts before the records it followed, are
+/// skipped.
+pub fn parse(msg: [u8]) -> Message fails { Malformed } {
+    if msg.len() < 12 { fail Malformed { at: msg.len() } }
+    let flags = be16(msg, 2)?
+    let questions = be16(msg, 4)?.to_u64()
+    let answers = be16(msg, 6)?.to_u64()
+    let m = Message {
+        id: be16(msg, 0)?,
+        is_response: (flags & 0x8000) != 0,
+        truncated: (flags & 0x0200) != 0,
+        rcode: (flags & 0x000f).to_u8(),
+        question_name: "",
+        question_type: 0,
+        mx: [],
+        ipv4: [],
+        ipv6: [],
+    }
+    let pos: u64 = 12
+    for q in 0..questions {
+        let (name, next) = read_name(msg, pos)?
+        if q == 0 {
+            m.question_name = name
+            m.question_type = be16(msg, next)?
+        }
+        pos = next + 4
+    }
+    for _ in 0..answers {
+        let (_, next) = read_name(msg, pos)?
+        let rtype = be16(msg, next)?
+        let rdlen = be16(msg, next + 8)?.to_u64()
+        let rdata = next + 10
+        if rdata + rdlen > msg.len() { fail Malformed { at: rdata } }
+        if rtype == TYPE_MX {
+            if rdlen < 3 { fail Malformed { at: rdata } }
+            let (host, _) = read_name(msg, rdata + 2)?
+            m.mx.push(Mx { preference: be16(msg, rdata)?, host })
+        } else if rtype == TYPE_A && rdlen == 4 {
+            m.ipv4.push(std.sys.Ipv4Addr.from_bits(be32(msg, rdata)?))
+        } else if rtype == TYPE_AAAA && rdlen == 16 {
+            m.ipv6.push(std.sys.Ipv6Addr { hi: be64(msg, rdata)?, lo: be64(msg, rdata + 8)? })
+        }
+        pos = rdata + rdlen
+    }
+    m
+}
+
+/// The name that starts at `start`, and the offset just past it where it was written (after
+/// the first compression pointer, if any). The name is lowercase.
+pub fn read_name(msg: [u8], start: u64) -> (str, u64) fails { Malformed } {
+    let name = std.bytes.Bytes.new()
+    let pos = start
+    let end: Option<u64> = .None
+    let jumps: u64 = 0
+    while true {
+        if pos >= msg.len() { fail Malformed { at: pos } }
+        let len = msg[pos].to_u64()
+        if len == 0 {
+            if end is .None { end = .Some(pos + 1) }
+            break
+        }
+        if (len & 0xc0) == 0xc0 {
+            if pos + 1 >= msg.len() { fail Malformed { at: pos } }
+            if end is .None { end = .Some(pos + 2) }
+            jumps += 1
+            if jumps > MAX_JUMPS { fail Malformed { at: pos } }
+            pos = ((len & 0x3f) << 8) | msg[pos + 1].to_u64()
+            continue
+        }
+        // 0x40 and 0x80 are reserved label types.
+        if (len & 0xc0) != 0 { fail Malformed { at: pos } }
+        if pos + 1 + len > msg.len() { fail Malformed { at: pos } }
+        if name.len() > 0 { name.push_byte('.') }
+        for i in pos + 1..pos + 1 + len {
+            let c = msg[i]
+            if c < 0x21 || c > 0x7e { fail Malformed { at: i } }
+            name.push_byte(std.text.ascii_lower(c))
+        }
+        if name.len() + 1 > MAX_NAME { fail Malformed { at: pos } }
+        pos = pos + 1 + len
+    }
+    let text = name.to_str() ?? ""
+    (text, end ?? pos + 1)
+}
+
+priv fn be16(msg: [u8], at: u64) -> u16 fails { Malformed } {
+    if at + 2 > msg.len() { fail Malformed { at } }
+    (msg[at].to_u16() << 8) | msg[at + 1].to_u16()
+}
+
+priv fn be32(msg: [u8], at: u64) -> u32 fails { Malformed } {
+    if at + 4 > msg.len() { fail Malformed { at } }
+    (be16(msg, at)?.to_u32() << 16) | be16(msg, at + 2)?.to_u32()
+}
+
+priv fn be64(msg: [u8], at: u64) -> u64 fails { Malformed } {
+    if at + 8 > msg.len() { fail Malformed { at } }
+    (be32(msg, at)?.to_u64() << 32) | be32(msg, at + 4)?.to_u64()
+}
