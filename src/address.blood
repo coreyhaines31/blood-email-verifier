@@ -1,0 +1,149 @@
+/// Address syntax. Accepts the dot-atom form of RFC 5321/5322, which is what real mail
+/// systems hand out: `local@domain`, where `domain` is a DNS host name with at least two labels.
+/// Quoted local parts, IP-literal domains and internationalized (non-ASCII) addresses are
+/// refused with their own reason, because v1 can't probe them reliably.
+namespace email_verifier.address
+
+/// RFC 5321 limits a path to 256 octets including the angle brackets, so 254 for the address.
+pub const MAX_ADDRESS: u64 = 254
+pub const MAX_LOCAL: u64 = 64
+pub const MAX_DOMAIN: u64 = 253
+pub const MAX_LABEL: u64 = 63
+
+/// An address split at its last `@`. `domain` is lowercased. `local` keeps its case, because
+/// only the receiving server decides whether its local parts are case-sensitive.
+@derive(Show, Eq)
+pub struct Parsed {
+    pub local: str,
+    pub domain: str,
+}
+
+/// Why an address isn't valid syntax.
+@derive(Copy, Show, Eq)
+pub enum Problem {
+    Empty
+    TooLong
+    MissingAt
+    EmptyLocal
+    LocalTooLong
+    QuotedLocal
+    BadLocalChar
+    BadLocalDots
+    EmptyDomain
+    DomainTooLong
+    IpLiteral
+    NonAscii
+    EmptyLabel
+    LabelTooLong
+    BadDomainChar
+    BadHyphen
+    SingleLabel
+    NumericTld
+}
+
+/// A short sentence for people.
+pub fn Problem.describe(p: Problem) -> str {
+    match p {
+        .Empty => "the address is empty",
+        .TooLong => "the address is longer than 254 characters",
+        .MissingAt => "the address has no @",
+        .EmptyLocal => "nothing comes before the @",
+        .LocalTooLong => "the part before the @ is longer than 64 characters",
+        .QuotedLocal => "quoted local parts are not supported in v1",
+        .BadLocalChar => "the part before the @ has a character that isn't allowed",
+        .BadLocalDots => "the part before the @ starts or ends with a dot, or has two dots in a row",
+        .EmptyDomain => "nothing comes after the @",
+        .DomainTooLong => "the domain is longer than 253 characters",
+        .IpLiteral => "IP-address domains like [192.0.2.1] are not supported in v1",
+        .NonAscii => "internationalized (non-ASCII) addresses are not supported in v1",
+        .EmptyLabel => "the domain has an empty label (two dots in a row, or a leading or trailing dot)",
+        .LabelTooLong => "a domain label is longer than 63 characters",
+        .BadDomainChar => "the domain has a character other than letters, digits, hyphens and dots",
+        .BadHyphen => "a domain label starts or ends with a hyphen",
+        .SingleLabel => "the domain needs at least two labels, like example.com",
+        .NumericTld => "the top-level domain is all digits",
+    }
+}
+
+/// Splits and checks `input` after trimming surrounding whitespace.
+pub fn parse(input: str) -> Parsed fails { Problem } {
+    let s = input.trim()
+    if s.is_empty() { fail .Empty }
+    if !s.is_ascii() { fail .NonAscii }
+    if s.len() > MAX_ADDRESS { fail .TooLong }
+    let .Some(at) = last_at(s) else { fail .MissingAt }
+    let local = s[0..at].clone()
+    let domain = std.text.ascii_lower_str(s[at + 1..].clone())
+    check_local(local)?
+    check_domain(domain)?
+    Parsed { local, domain }
+}
+
+/// Checks a host name the way `parse` checks the part after the `@`. `name` must be lowercase.
+pub fn check_domain(name: str) -> () fails { Problem } {
+    if name.is_empty() { fail .EmptyDomain }
+    if name.byte(0) == '[' { fail .IpLiteral }
+    if name.len() > MAX_DOMAIN { fail .DomainTooLong }
+    let labels = name.split(".")
+    if labels.len() < 2 {
+        if labels[0].is_empty() { fail .EmptyLabel }
+        check_label(labels[0])?
+        fail .SingleLabel
+    }
+    for label in labels.view_of() { check_label(label)? }
+    if all_digits(labels[labels.len() - 1]) { fail .NumericTld }
+}
+
+priv fn last_at(s: str) -> Option<u64> {
+    loop (i: u64 = s.len()) {
+        if i == 0 { return .None }
+        if s.byte(i - 1) == '@' { return .Some(i - 1) }
+        continue(i - 1)
+    }
+}
+
+priv fn check_local(local: str) -> () fails { Problem } {
+    if local.is_empty() { fail .EmptyLocal }
+    if local.len() > MAX_LOCAL { fail .LocalTooLong }
+    if local.byte(0) == '"' { fail .QuotedLocal }
+    let last = local.len() - 1
+    for i in 0..local.len() {
+        let c = local.byte(i)
+        if c == '.' {
+            if i == 0 || i == last || local.byte(i - 1) == '.' { fail .BadLocalDots }
+        } else if !is_atext(c) {
+            fail .BadLocalChar
+        }
+    }
+}
+
+priv fn check_label(label: str) -> () fails { Problem } {
+    if label.is_empty() { fail .EmptyLabel }
+    if label.len() > MAX_LABEL { fail .LabelTooLong }
+    for i in 0..label.len() {
+        let c = label.byte(i)
+        if !(is_alpha(c) || is_digit(c) || c == '-') { fail .BadDomainChar }
+    }
+    if label.byte(0) == '-' || label.byte(label.len() - 1) == '-' { fail .BadHyphen }
+}
+
+priv fn all_digits(s: str) -> bool {
+    for i in 0..s.len() {
+        if !is_digit(s.byte(i)) { return false }
+    }
+    true
+}
+
+priv fn is_alpha(c: u8) -> bool { (c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z') }
+
+priv fn is_digit(c: u8) -> bool { c >= '0' && c <= '9' }
+
+/// RFC 5322 `atext`: letters, digits and ``!#$%&'*+-/=?^_`{|}~``.
+priv fn is_atext(c: u8) -> bool {
+    if is_alpha(c) || is_digit(c) { return true }
+    let specials = r"!#$%&'*+-/=?^_`{|}~"
+    for i in 0..specials.len() {
+        if specials.byte(i) == c { return true }
+    }
+    false
+}
