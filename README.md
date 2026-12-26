@@ -6,7 +6,7 @@ An open-source email verification engine written in [Blood](https://github.com/a
 - **Domain**: whether the domain exists.
 - **Mail servers**: MX records, the domain's own address when it has no MX (RFC 5321 §5.1), and null MX (RFC 7505).
 - **Disposable domains**: matches against a bundled list of 12,730 disposable-email domains.
-- **Mailbox**: an SMTP `RCPT TO` probe that asks the domain's mail server whether it accepts the address. It **never sends a message**.
+- **Mailbox**: an SMTP `RCPT TO` probe that asks the domain's mail server whether it accepts the address. It **never sends a message**. When the server offers STARTTLS, the probe switches to TLS first.
 
 It prints a readable report or JSON. There are no accounts, no hosted service, no paid APIs, no analytics and no tracking. The only network traffic goes to your nameserver and to the domain's own mail servers.
 
@@ -51,10 +51,11 @@ no-such-user-7f3a9c@gmail.com
   disposable   no
   mailbox      rejected by gmail-smtp-in.l.google.com: 550 5.1.1 The email account that you tried to reach does not exist. ...
   catch-all    not checked
+  tls          STARTTLS (TLS 1.3, certificate verified)
   attempts     gmail-smtp-in.l.google.com (173.194.43.27:25): RCPT TO: 550 5.1.1 ...
 ```
 
-With `--json`, one address prints one object and several print an array. Each object has `address`, `verdict` and `reason`, plus `syntax`, `domain` (with `mail_servers`), `disposable` and `smtp` (with `mailbox`, `catch_all`, the deciding `reply`, and every connection `attempt`).
+With `--json`, one address prints one object and several print an array. Each object has `address`, `verdict` and `reason`, plus `syntax`, `domain` (with `mail_servers`), `disposable` and `smtp` (with `mailbox`, `catch_all`, `tls`, the deciding `reply`, and every connection `attempt`).
 
 ### Options
 
@@ -64,7 +65,7 @@ With `--json`, one address prints one object and several print an array. Each ob
 | `--no-smtp` | Skip the SMTP probe |
 | `--no-catch-all` | Skip the random-address catch-all check |
 | `--dns-server IP[:PORT]` | Nameserver to ask. Default: the first IPv4 `nameserver` in `/etc/resolv.conf` |
-| `--helo NAME` | Name to give in `EHLO`. Default: `localhost`. Many servers distrust that, so use a host name you control |
+| `--helo NAME` | Name to give in `EHLO`. Default: this machine's hostname when it's a fully qualified name (not `localhost`), else `verifier.local`. Servers trust a name with matching forward and reverse DNS, so use a host name you control |
 | `--from ADDRESS` | `MAIL FROM` address. Default: the null sender `<>` |
 | `--smtp-port PORT` | Default: 25 |
 | `--timeout SECONDS` | Limit for each network step. Default: 10 |
@@ -86,6 +87,16 @@ The exit status is 0 when every address is deliverable, 1 when any is undelivera
 
 For each MX host in preference order (up to 3 hosts, 2 addresses each), the probe connects, reads the greeting, and sends `EHLO` (falling back to `HELO`), `MAIL FROM`, `RCPT TO:<address>` and, if that's accepted, `RCPT TO:<verify-probe-random@domain>` for the catch-all check. It ends with `QUIT`. It never sends `DATA`, so no message can be delivered.
 
+If the `EHLO` reply lists `STARTTLS`, the probe sends `STARTTLS`, switches to TLS 1.3, checks the server's certificate against the system's CAs and the MX host name, and says `EHLO` again before `MAIL FROM` (RFC 3207). The `tls` field says how that went:
+
+| `tls` | Meaning |
+|---|---|
+| `encrypted` | `MAIL FROM` and `RCPT TO` went over TLS 1.3 with a verified certificate |
+| `not_offered` | The server didn't offer STARTTLS, so the probe ran without encryption |
+| `refused` | The server offered STARTTLS but refused it, so the probe went on without encryption |
+| `failed` | The handshake failed (an untrusted certificate, a name mismatch, or a server without TLS 1.3), so the probe reconnected and ran without encryption. `attempts` says why |
+| `not_checked` | No session got as far as `EHLO` |
+
 Some things to know before you run it at volume:
 
 - **Many networks block outbound port 25**, including most home ISPs and many cloud providers. You'll see `unreachable` with `connection refused` or a timeout in `attempts`.
@@ -99,12 +110,14 @@ blood test                           # unit and end-to-end tests
 blood build email_verifier.main -o email-verifier && sh tests/cli_smoke.sh ./email-verifier
 ```
 
-The tests never touch the internet and never send mail. End-to-end tests start a fake nameserver (UDP, plus TCP for truncated answers) and a scripted fake SMTP server on loopback in forked tasks, then run the real resolver and probe against them. They cover accepted, rejected, catch-all, greylisted, refused, silent, garbled and unreachable servers, MX fallback, NXDOMAIN, null MX, implicit MX, SERVFAIL and timeouts. The fake SMTP server records every command, and the tests check that `DATA` never appears.
+GitHub Actions runs `blood check`, `blood lint`, `blood test`, the build and the smoke test with the pinned toolchain on every push and pull request.
+
+The tests never touch the internet and never send mail. End-to-end tests start a fake nameserver (UDP, plus TCP for truncated answers) and a scripted fake SMTP server on loopback in forked tasks, then run the real resolver and probe against them. They cover accepted, rejected, catch-all, greylisted, refused, silent, garbled and unreachable servers, MX fallback, NXDOMAIN, null MX, implicit MX, SERVFAIL and timeouts. The fake SMTP server can offer STARTTLS with a throwaway test certificate (`sh tools/gen_test_certs.sh` remakes it), and the tests cover an encrypted session, an untrusted certificate, a name mismatch, a refused STARTTLS, and replies injected before the handshake. The fake SMTP server records every command, and the tests check that `DATA` never appears.
 
 ## Limitations in v1
 
 - Quoted local parts (`"john doe"@example.com`), IP-literal domains and internationalized (non-ASCII) addresses are refused as unsupported.
-- No STARTTLS. `RCPT` probing doesn't need it, but a server that requires TLS before `MAIL FROM` comes out `blocked`.
+- STARTTLS is opportunistic, as it is between mail servers: when TLS fails, the probe falls back to plain text, so someone on the network path can force an unencrypted check. It speaks TLS 1.3 only, using Blood's own TLS library, which is pre-alpha and unaudited.
 - Only IPv4 nameservers are read from `/etc/resolv.conf`; pass `--dns-server` otherwise. DNS replies aren't DNSSEC-validated.
 - Addresses are checked one after another, not in parallel.
 
@@ -120,10 +133,11 @@ The tests never touch the internet and never send mail. End-to-end tests start a
 | `src/disposable.blood` | Disposable-domain matching (list in `src/disposable_list.blood`) |
 | `src/dns.blood` | DNS wire format |
 | `src/resolver.blood` | UDP/TCP stub resolver and mail routing |
+| `src/netio.blood` | Sockets with time limits, and the switch to TLS for STARTTLS |
 | `src/smtp.blood` | SMTP reply parser and RCPT probe |
 | `src/verify.blood` | Runs the checks, decides the verdict, builds the report |
 | `src/render.blood`, `src/main.blood` | Text output and the command line |
-| `src/testkit/` | Fake nameserver and fake SMTP server for tests |
+| `src/testkit/` | Fake nameserver, fake SMTP server and test TLS certificate for tests |
 
 ## License
 
