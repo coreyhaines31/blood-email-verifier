@@ -146,3 +146,21 @@ MIT. See [LICENSE](LICENSE). The bundled disposable-domain list is CC0 1.0.
 ## Hosted verification
 
 This checks syntax, domain, mail servers, disposable domains, and whether a mailbox accepts mail. For hosted verification, including catch-all and reputation checks, see [Truelist](https://truelist.io).
+
+## Other Blood primitives
+
+Other small open-source tools in the same set of Blood primitives:
+
+- [blood-analytics](https://github.com/coreyhaines31/blood-analytics): a small self-hosted collector for pageviews and custom events
+- [blood-seo-crawler](https://github.com/coreyhaines31/blood-seo-crawler): crawls a site and reports SEO problems
+- [blood-forms](https://github.com/coreyhaines31/blood-forms): a single-binary endpoint that stores HTML form submissions
+- [blood-links](https://github.com/coreyhaines31/blood-links): a short-link and UTM redirector with click reports
+- [blood-sitemap](https://github.com/coreyhaines31/blood-sitemap): checks sitemaps and robots.txt, and generates sitemaps
+- [blood-structured-data](https://github.com/coreyhaines31/blood-structured-data): checks a page's JSON-LD structured data
+- [blood-og-image](https://github.com/coreyhaines31/blood-og-image): writes 1200x630 Open Graph PNG images
+- [blood-link-preview](https://github.com/coreyhaines31/blood-link-preview): reads a page's title, description, and Open Graph and Twitter tags
+- [blood-uptime](https://github.com/coreyhaines31/blood-uptime): checks a site's status, response time, and TLS certificate expiry
+- [blood-webhooks](https://github.com/coreyhaines31/blood-webhooks): stores incoming webhooks and forwards them with retries
+- [blood-invoice](https://github.com/coreyhaines31/blood-invoice): renders an invoice PDF from JSON
+- [blood-email-auth](https://github.com/coreyhaines31/blood-email-auth): checks a domain's SPF, DMARC, and DKIM records
+- [blood-llms-txt](https://github.com/coreyhaines31/blood-llms-txt): checks that a site's llms.txt exists and has the usual shape
