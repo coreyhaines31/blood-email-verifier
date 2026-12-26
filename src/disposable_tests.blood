@@ -1,0 +1,30 @@
+namespace email_verifier.disposable
+
+test "matches an exact entry" {
+    assert match_of("mailinator.com") == .Some("mailinator.com")
+}
+
+test "matches a subdomain of an entry, naming the entry" {
+    assert match_of("inbox.mailinator.com") == .Some("mailinator.com")
+}
+
+test "a domain that only ends with an entry's text doesn't match" {
+    // "mymailinator.com" ends with "mailinator.com" but is a different domain.
+    assert match_of("mymailinator.com") == .None
+}
+
+test "ordinary domains and bare TLDs don't match" {
+    assert match_of("gmail.com") == .None
+    assert match_of("example.org") == .None
+    assert match_of("com") == .None
+}
+
+test "the list is framed by newlines so the first and last entries match" {
+    assert LIST.starts_with("\n")
+    assert LIST.ends_with("\n")
+    let lines = LIST.trim().lines()
+    assert match_of(lines[0]) == .Some(lines[0].clone())
+    assert match_of(lines[lines.len() - 1]) == .Some(lines[lines.len() - 1].clone())
+    assert count() == lines.len()
+    assert count() > 10000
+}
