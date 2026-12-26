@@ -1,0 +1,7 @@
+Package {
+    name: "email_verifier"
+    version: "0.1.0"
+    entry: "email_verifier.main"
+    toolchain: "0.0.23"
+    src: "src"
+}
