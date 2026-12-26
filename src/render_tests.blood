@@ -19,6 +19,7 @@ priv fn sample() -> email_verifier.verify.Report {
         smtp: email_verifier.verify.SmtpReport {
             mailbox: "accepted",
             catch_all: "yes",
+            tls: "encrypted",
             server: "mx1.example.test",
             code: .Some(250),
             enhanced_code: "2.1.5",
@@ -40,6 +41,7 @@ test "text output lists every check under the address" {
           disposable   no
           mailbox      accepted by mx1.example.test: 250 2.1.5 OK
           catch-all    yes (the server accepts any address)
+          tls          STARTTLS (TLS 1.3, certificate verified)
           attempts     mx1.example.test (192.0.2.1:25): RCPT TO: 250 2.1.5 OK
 
         """

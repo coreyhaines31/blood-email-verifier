@@ -1,6 +1,7 @@
-/// The SMTP probe. It connects to a domain's mail servers in preference order, says EHLO, gives
-/// a sender with MAIL FROM, and asks RCPT TO for the address. It never sends DATA, so no
-/// message is ever sent, and it ends every session with QUIT.
+/// The SMTP probe. It connects to a domain's mail servers in preference order, says EHLO,
+/// switches to TLS with STARTTLS when the server offers it, gives a sender with MAIL FROM, and
+/// asks RCPT TO for the address. It never sends DATA, so no message is ever sent, and it ends
+/// every session with QUIT.
 ///
 /// When the server accepts the address, the probe asks RCPT TO once more for a random address
 /// at the same domain. A server that accepts that too accepts every address ("catch-all"), so
@@ -24,6 +25,9 @@ pub struct Options {
     /// How many MX hosts to try before giving up.
     pub max_hosts: u64 = 3,
     pub check_catch_all: bool = true,
+    /// The CAs a STARTTLS certificate must chain to. When the check fails, the probe reconnects
+    /// and goes on without TLS, so an empty store means every session ends up in the clear.
+    pub roots: tls.TrustStore = tls.TrustStore.new(),
 }
 
 /// A mail server and its addresses, in the order to try them.
@@ -106,6 +110,42 @@ pub fn CatchAll.label(c: CatchAll) -> str {
     }
 }
 
+/// What happened with STARTTLS (RFC 3207) on the server that decided the probe.
+@derive(Copy, Show, Eq)
+pub enum StartTls {
+    /// The session switched to TLS 1.3, with a verified certificate, before MAIL FROM.
+    Encrypted
+    /// The server didn't offer STARTTLS, so the probe went on without encryption.
+    NotOffered
+    /// The server offered STARTTLS but refused the command, so the probe went on without
+    /// encryption.
+    Refused
+    /// The TLS handshake failed (an untrusted certificate, or a server without TLS 1.3, for
+    /// example), so the probe reconnected and went on without encryption.
+    Failed
+    /// No session got as far as EHLO.
+    NotChecked
+}
+
+pub fn StartTls.label(t: StartTls) -> str {
+    match t {
+        .Encrypted => "encrypted",
+        .NotOffered => "not_offered",
+        .Refused => "refused",
+        .Failed => "failed",
+        .NotChecked => "not_checked",
+    }
+}
+
+/// Whether an EHLO reply lists the STARTTLS extension.
+pub fn offers_starttls(ehlo: Reply) -> bool {
+    if ehlo.code != 250 { return false }
+    for w in ehlo.text.split(" ").view_of() {
+        if std.text.ascii_upper_str(w) == "STARTTLS" { return true }
+    }
+    false
+}
+
 /// One connection attempt and how it ended.
 @derive(Show)
 pub struct Attempt {
@@ -119,6 +159,7 @@ pub struct Attempt {
 pub struct Probe {
     pub mailbox: Mailbox,
     pub catch_all: CatchAll,
+    pub tls: StartTls,
     pub host: str,
     pub reply: Option<Reply>,
     pub attempts: Vec<Attempt>,
@@ -211,9 +252,10 @@ pub fn classify_decoy(r: Reply) -> CatchAll {
 
 /// Probes `address` at each target in turn. `decoy` is the random address for the catch-all
 /// check, at the same domain.
-pub fn probe(opts: Options, targets: [Target], address: str, decoy: str) -> Probe needs { std.sys.Net, std.sys.Poll } {
+pub fn probe(opts: Options, targets: [Target], address: str, decoy: str) -> Probe needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random } {
     let attempts: Vec<Attempt> = []
     let refusal: Option<Reply> = .None
+    let refusal_tls: StartTls = .NotChecked
     let saw_garbage = false
     let hosts: u64 = 0
     for t in targets {
@@ -228,22 +270,33 @@ pub fn probe(opts: Options, targets: [Target], address: str, decoy: str) -> Prob
         for i in 0..n {
             let addr = std.sys.SocketAddr.from_ip(t.addrs[i], opts.port)
             let ip = addr.text()
-            let s = session(opts, addr, address, decoy) catch {
-                e => {
-                    if e is .Protocol { .. } { saw_garbage = true }
-                    attempts.push(Attempt { host: t.host.clone(), ip, outcome: e.describe() })
-                    continue
-                },
+            let s = try session(opts, t.host, addr, address, decoy, true)
+            // A failed handshake leaves nothing to talk to, so reconnect and go on in the clear,
+            // as mail servers do with each other.
+            let tls_failed = false
+            if s is .Ok(Session.TlsFailed { detail }) {
+                attempts.push(Attempt { host: t.host.clone(), ip: ip.clone(), outcome: "STARTTLS failed: $detail; retrying without TLS" })
+                tls_failed = true
+                s = try session(opts, t.host, addr, address, decoy, false)
             }
             match move s {
-                .Decided { mailbox, catch_all, reply } => {
-                    attempts.push(Attempt { host: t.host.clone(), ip, outcome: "RCPT TO: ${reply.summary()}" })
-                    return Probe { mailbox, catch_all, host: t.host.clone(), reply: .Some(reply), attempts }
+                .Err(e) => {
+                    if e is .Protocol { .. } { saw_garbage = true }
+                    attempts.push(Attempt { host: t.host.clone(), ip, outcome: e.describe() })
                 },
-                .Refused { reply, stage } => {
+                .Ok(.Decided { mailbox, catch_all, reply, tls }) => {
+                    attempts.push(Attempt { host: t.host.clone(), ip, outcome: "RCPT TO: ${reply.summary()}" })
+                    let tls = if tls_failed { StartTls.Failed } else { tls }
+                    return Probe { mailbox, catch_all, tls, host: t.host.clone(), reply: .Some(reply), attempts }
+                },
+                .Ok(.Refused { reply, stage, tls }) => {
                     attempts.push(Attempt { host: t.host.clone(), ip, outcome: "$stage: ${reply.summary()}" })
                     refusal = .Some(reply)
+                    refusal_tls = if tls_failed { StartTls.Failed } else { tls }
                     break
+                },
+                .Ok(.TlsFailed { detail }) => {
+                    attempts.push(Attempt { host: t.host.clone(), ip, outcome: "STARTTLS failed: $detail" })
                 },
             }
         }
@@ -252,7 +305,7 @@ pub fn probe(opts: Options, targets: [Target], address: str, decoy: str) -> Prob
         .Some(r) => if r.code >= 400 && r.code < 500 { temporary(r) } else { .Blocked },
         .None => if saw_garbage { .ProtocolError } else { .Unreachable },
     }
-    Probe { mailbox, catch_all: .NotChecked, host: "", reply: refusal, attempts }
+    Probe { mailbox, catch_all: .NotChecked, tls: refusal_tls, host: "", reply: refusal, attempts }
 }
 
 /// Why a session ended before the server said anything about the mailbox.
@@ -274,63 +327,94 @@ pub fn SessionError.describe(e: SessionError) -> str {
 }
 
 priv enum Session {
-    Decided { mailbox: Mailbox, catch_all: CatchAll, reply: Reply }
-    Refused { reply: Reply, stage: str }
+    Decided { mailbox: Mailbox, catch_all: CatchAll, reply: Reply, tls: StartTls }
+    Refused { reply: Reply, stage: str, tls: StartTls }
+    /// The server agreed to STARTTLS but the handshake failed, which leaves the connection
+    /// unusable.
+    TlsFailed { detail: str }
 }
 
-priv fn session(opts: view Options, addr: std.sys.SocketAddr, rcpt: str, decoy: str) -> Session needs { std.sys.Net, std.sys.Poll } fails { SessionError } {
+/// One SMTP session with the server at `addr`, named `host`. With `starttls`, it switches to TLS
+/// when the server offers it.
+priv fn session(opts: view Options, host: str, addr: std.sys.SocketAddr, rcpt: str, decoy: str, starttls: bool) -> Session needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random } fails { SessionError } {
     let fd = email_verifier.netio.connect(addr, opts.timeout_ms) catch {
         e => fail .Network { detail: email_verifier.netio.describe(e) },
     }
-    defer std.sys.Net.close_quiet(move fd)
+    let c = email_verifier.netio.Conn.clear(move fd)
+    let res = try dialog(opts, mut c, host, rcpt, decoy, starttls)
+    c.close()
+    match move res {
+        .Ok(s) => s,
+        .Err(e) => fail e,
+    }
+}
+
+priv fn dialog(opts: view Options, mut c: email_verifier.netio.Conn, host: str, rcpt: str, decoy: str, starttls: bool) -> Session needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random } fails { SessionError } {
     let r = Reader.new()
-    let greeting = read_reply(fd, mut r, opts.timeout_ms, "the greeting")?
-    if greeting.code != 220 { return .Refused { reply: greeting, stage: "greeting" } }
-    let hello = command(fd, mut r, "EHLO ${opts.helo}", opts.timeout_ms, "EHLO")?
+    let greeting = read_reply(mut c, mut r, opts.timeout_ms, "the greeting")?
+    if greeting.code != 220 { return .Refused { reply: greeting, stage: "greeting", tls: .NotChecked } }
+    let tls: StartTls = .NotOffered
+    let hello = command(mut c, mut r, "EHLO ${opts.helo}", opts.timeout_ms, "EHLO")?
     if hello.code != 250 {
-        let helo = command(fd, mut r, "HELO ${opts.helo}", opts.timeout_ms, "HELO")?
+        let helo = command(mut c, mut r, "HELO ${opts.helo}", opts.timeout_ms, "HELO")?
         if helo.code != 250 {
-            quit(fd, mut r)
-            return .Refused { reply: helo, stage: "HELO" }
+            quit(mut c, mut r)
+            return .Refused { reply: helo, stage: "HELO", tls: .NotChecked }
+        }
+    } else if starttls && offers_starttls(hello) {
+        let answer = command(mut c, mut r, "STARTTLS", opts.timeout_ms, "STARTTLS")?
+        if answer.code == 220 {
+            // Anything after the 220 arrived in the clear, before TLS, so trusting it would let
+            // an attacker inject replies into the encrypted session (RFC 3207 §4.2).
+            if !r.inbox.is_empty() { return .TlsFailed { detail: "the server sent more after its STARTTLS reply" } }
+            c.start_tls_client(host, opts.roots, opts.timeout_ms) catch {
+                e => return .TlsFailed { detail: conn_detail(e) },
+            }
+            tls = .Encrypted
+            // RFC 3207 §4.2: forget what the server said before TLS and greet it again.
+            r = Reader.new()
+            let again = command(mut c, mut r, "EHLO ${opts.helo}", opts.timeout_ms, "EHLO after STARTTLS")?
+            if again.code != 250 {
+                quit(mut c, mut r)
+                return .Refused { reply: again, stage: "EHLO after STARTTLS", tls }
+            }
+        } else {
+            tls = .Refused
         }
     }
-    let mail = command(fd, mut r, "MAIL FROM:<${opts.mail_from}>", opts.timeout_ms, "MAIL FROM")?
+    let mail = command(mut c, mut r, "MAIL FROM:<${opts.mail_from}>", opts.timeout_ms, "MAIL FROM")?
     if mail.code != 250 {
-        quit(fd, mut r)
-        return .Refused { reply: mail, stage: "MAIL FROM" }
+        quit(mut c, mut r)
+        return .Refused { reply: mail, stage: "MAIL FROM", tls }
     }
-    let reply = command(fd, mut r, "RCPT TO:<$rcpt>", opts.timeout_ms, "RCPT TO")?
+    let reply = command(mut c, mut r, "RCPT TO:<$rcpt>", opts.timeout_ms, "RCPT TO")?
     let mailbox = classify_rcpt(reply)
     let catch_all: CatchAll = .NotChecked
     if mailbox == .Accepted && opts.check_catch_all {
         catch_all = try {
-            classify_decoy(command(fd, mut r, "RCPT TO:<$decoy>", opts.timeout_ms, "RCPT TO")?)
+            classify_decoy(command(mut c, mut r, "RCPT TO:<$decoy>", opts.timeout_ms, "RCPT TO")?)
         } catch {
             SessionError.Network { .. } | SessionError.Timeout { .. } | SessionError.Closed { .. } | SessionError.Protocol { .. } => .Unknown,
         }
     }
-    quit(fd, mut r)
-    .Decided { mailbox, catch_all, reply }
+    quit(mut c, mut r)
+    .Decided { mailbox, catch_all, reply, tls }
 }
 
-priv fn command(fd: view std.os.Fd, mut r: Reader, line: str, timeout_ms: u64, stage: str) -> Reply needs { std.sys.Net, std.sys.Poll } fails { SessionError } {
-    std.sys.Net.send(fd, std.bytes.of_str("$line\r\n").view_of()) catch {
-        e => fail .Network { detail: email_verifier.netio.describe(e) },
+priv fn command(mut c: email_verifier.netio.Conn, mut r: Reader, line: str, timeout_ms: u64, stage: str) -> Reply needs { std.sys.Net, std.sys.Poll } fails { SessionError } {
+    c.send(std.bytes.of_str("$line\r\n").view_of(), timeout_ms) catch {
+        e => fail session_error(e, stage),
     }
-    read_reply(fd, mut r, timeout_ms, stage)?
+    read_reply(mut c, mut r, timeout_ms, stage)?
 }
 
-priv fn read_reply(fd: view std.os.Fd, mut r: Reader, timeout_ms: u64, stage: str) -> Reply needs { std.sys.Net, std.sys.Poll } fails { SessionError } {
+priv fn read_reply(mut c: email_verifier.netio.Conn, mut r: Reader, timeout_ms: u64, stage: str) -> Reply needs { std.sys.Net, std.sys.Poll } fails { SessionError } {
     while true {
         let got = r.next() catch { BadReply { line } => fail .Protocol { detail: "the reply to $stage isn't SMTP: $line" } }
         if got is .Some(_) { return got ?? Reply { code: 0, enhanced: "", text: "" } }
-        let ready = email_verifier.netio.wait_readable(fd, timeout_ms) catch {
-            e => fail .Network { detail: email_verifier.netio.describe(e) },
-        }
-        if !ready { fail .Timeout { stage: stage.clone() } }
         let buf = std.bytes.Bytes.with_capacity(4096)
-        let n = std.sys.Net.recv_upto(fd, mut buf, 4096) catch {
-            e => fail .Network { detail: email_verifier.netio.describe(e) },
+        let n = c.recv(mut buf, timeout_ms) catch {
+            e => fail session_error(e, stage),
         }
         if n == 0 { fail .Closed { stage: stage.clone() } }
         r.feed(buf.view_of())
@@ -338,10 +422,26 @@ priv fn read_reply(fd: view std.os.Fd, mut r: Reader, timeout_ms: u64, stage: st
     fail .Closed { stage: stage.clone() }
 }
 
+priv fn session_error(e: email_verifier.netio.ConnError, stage: str) -> SessionError {
+    match e {
+        .Timeout => .Timeout { stage: stage.clone() },
+        .Closed => .Closed { stage: stage.clone() },
+        .Failed { detail } => .Network { detail: detail.clone() },
+    }
+}
+
+priv fn conn_detail(e: email_verifier.netio.ConnError) -> str {
+    match e {
+        .Timeout => "no TLS handshake in time",
+        .Closed => "the server closed the connection",
+        .Failed { detail } => detail.clone(),
+    }
+}
+
 /// Says QUIT and waits briefly for the goodbye. The session's answer is already in hand, so a
 /// server that hangs up instead of saying goodbye changes nothing.
-priv fn quit(fd: view std.os.Fd, mut r: Reader) needs { std.sys.Net, std.sys.Poll } {
-    let _ = command(fd, mut r, "QUIT", 2000, "QUIT") catch {
+priv fn quit(mut c: email_verifier.netio.Conn, mut r: Reader) needs { std.sys.Net, std.sys.Poll } {
+    let _ = command(mut c, mut r, "QUIT", 2000, "QUIT") catch {
         SessionError.Network { .. } | SessionError.Timeout { .. } | SessionError.Closed { .. } | SessionError.Protocol { .. } => return,
     }
 }

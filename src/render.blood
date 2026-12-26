@@ -20,6 +20,7 @@ pub fn text(r: view email_verifier.verify.Report) -> str {
     row(mut s, "disposable", disposable)
     row(mut s, "mailbox", mailbox_line(r.smtp))
     row(mut s, "catch-all", catch_all_line(r.smtp.catch_all))
+    row(mut s, "tls", tls_line(r.smtp.tls))
     if r.smtp.attempts.len() > 0 {
         let lines: Vec<str> = []
         for a in r.smtp.attempts.view_of() {
@@ -58,6 +59,20 @@ priv fn mailbox_line(m: view email_verifier.verify.SmtpReport) -> str {
     if m.reply.is_empty() { return state }
     if m.server.is_empty() { return "$state: ${m.reply}" }
     "$state by ${m.server}: ${m.reply}"
+}
+
+priv fn tls_line(t: str) -> str {
+    if t == "encrypted" {
+        "STARTTLS (TLS 1.3, certificate verified)"
+    } else if t == "not_offered" {
+        "not offered by the server; checked without encryption"
+    } else if t == "refused" {
+        "the server refused STARTTLS; checked without encryption"
+    } else if t == "failed" {
+        "STARTTLS failed (see attempts); checked without encryption"
+    } else {
+        "not checked"
+    }
 }
 
 priv fn catch_all_line(c: str) -> str {

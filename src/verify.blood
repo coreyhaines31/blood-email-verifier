@@ -78,6 +78,9 @@ pub struct SmtpReport {
     pub mailbox: str,
     /// "yes", "no", "unknown" or "not_checked".
     pub catch_all: str,
+    /// A `smtp.StartTls` label: "encrypted", "not_offered", "refused", "failed" or
+    /// "not_checked". Anything but "encrypted" means the probe ran without encryption.
+    pub tls: str,
     /// The MX host that gave the deciding reply, or "".
     pub server: str,
     pub code: Option<u16>,
@@ -98,7 +101,7 @@ pub struct Report {
 }
 
 /// Checks `input`. `decoy_local` is the local part to use for the catch-all check.
-pub fn check(opts: Options, input: str, decoy_local: str) -> Report needs { std.sys.Net, std.sys.Poll, std.sys.Random } {
+pub fn check(opts: Options, input: str, decoy_local: str) -> Report needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random } {
     let address = input.trim()
     let parsed = email_verifier.address.parse(address) catch {
         p => return Report {
@@ -174,6 +177,7 @@ pub fn check(opts: Options, input: str, decoy_local: str) -> Report needs { std.
     let smtp = SmtpReport {
         mailbox: p.mailbox.label(),
         catch_all: p.catch_all.label(),
+        tls: p.tls.label(),
         server: p.host.clone(),
         code,
         enhanced_code: enhanced,
@@ -225,6 +229,7 @@ priv fn skipped_smtp() -> SmtpReport {
     SmtpReport {
         mailbox: email_verifier.smtp.Mailbox.Skipped.label(),
         catch_all: email_verifier.smtp.CatchAll.NotChecked.label(),
+        tls: email_verifier.smtp.StartTls.NotChecked.label(),
         server: "",
         code: .None,
         enhanced_code: "",

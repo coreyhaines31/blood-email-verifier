@@ -10,7 +10,8 @@ pub const HELP: str = """
 
     Checks each address's syntax, its domain and mail servers (MX), whether the domain
     is a known disposable-email domain, and whether its mail server accepts the mailbox
-    (an SMTP RCPT TO probe that never sends a message).
+    (an SMTP RCPT TO probe that never sends a message). When the mail server offers
+    STARTTLS, the probe switches to TLS before asking about the mailbox.
 
     Options:
       --json              Print JSON instead of text (an object, or an array for several addresses)
@@ -153,7 +154,7 @@ pub fn exit_status(verdicts: [str]) -> u8 {
 }
 
 /// Runs the command with `args` (without the program name) and returns its exit status.
-pub fn run(args: [str]) -> u8 needs { std.sys.Stdio, std.sys.Fs, std.sys.Net, std.sys.Poll, std.sys.Random } {
+pub fn run(args: [str]) -> u8 needs { std.sys.Stdio, std.sys.Fs, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.TlsRoots } {
     let cli = parse_args(args) catch {
         Usage { message } => {
             std.sys.Stdio.eprintln("email-verifier: $message")
@@ -183,6 +184,8 @@ pub fn run(args: [str]) -> u8 needs { std.sys.Stdio, std.sys.Fs, std.sys.Net, st
         return 64
     }
     let timeout_ms = cli.timeout_secs * 1000
+    // Without system CAs every STARTTLS certificate check fails, and the probe goes on in the clear.
+    let roots = tls.TrustStore.system() ?? tls.TrustStore.new()
     let opts = email_verifier.verify.Options {
         dns: email_verifier.resolver.Options { server, timeout_ms: std.num.min(timeout_ms, 5000) },
         smtp: email_verifier.smtp.Options {
@@ -191,6 +194,7 @@ pub fn run(args: [str]) -> u8 needs { std.sys.Stdio, std.sys.Fs, std.sys.Net, st
             mail_from: cli.mail_from.clone(),
             timeout_ms,
             check_catch_all: cli.catch_all,
+            roots,
         },
         probe_smtp: cli.probe_smtp,
     }

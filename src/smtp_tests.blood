@@ -26,14 +26,41 @@ priv fn local_target(host: str, ip: str) -> Target {
 }
 
 /// Probes "user@example.test" against one fake server running `script`.
-priv fn probe_fake(script: email_verifier.testkit.SmtpScript, timeout_ms: u64) -> (Probe, Vec<str>) needs { std.sys.Net, std.sys.Poll, std.tasks.Tasks } fails { std.sys.IoError } {
+priv fn probe_fake(script: email_verifier.testkit.SmtpScript, timeout_ms: u64) -> (Probe, Vec<str>) needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, std.tasks.Tasks } fails { std.sys.IoError } {
+    probe_tls(script, opts(0, timeout_ms), "mx.example.test", 1)?
+}
+
+/// Probes "user@example.test" at `host` (127.0.0.1) with `o`, against a fake server that runs
+/// `script` for up to `connections` connections. `o.port` is replaced by the server's.
+priv fn probe_tls(script: email_verifier.testkit.SmtpScript, move o: Options, host: str, connections: u64) -> (Probe, Vec<str>) needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, std.tasks.Tasks } fails { std.sys.IoError } {
     let (raw, port) = email_verifier.testkit.tcp_listen_local(0)?
+    o.port = port
     scope {
-        let server = fork { email_verifier.testkit.serve_smtp_once(raw, script) }
-        let targets = [local_target("mx.example.test", "127.0.0.1")]
-        let p = probe(opts(port, timeout_ms), targets, "user@example.test", "decoy-123@example.test")
+        let server = fork { email_verifier.testkit.serve_smtp(raw, script, connections) }
+        let p = probe(o, [local_target(host, "127.0.0.1")], "user@example.test", "decoy-123@example.test")
         (p, std.tasks.Task.join_ok(move server))
     }
+}
+
+/// Options that trust the fake server's test CA.
+priv fn tls_opts() -> Options {
+    Options { port: 0, helo: "verifier.test", timeout_ms: 3000, roots: email_verifier.testkit.test_roots() }
+}
+
+priv fn starttls_script() -> email_verifier.testkit.SmtpScript {
+    email_verifier.testkit.SmtpScript {
+        ehlo: email_verifier.testkit.EHLO_STARTTLS,
+        starttls: "220 2.0.0 Ready to start TLS",
+        rcpt: [email_verifier.testkit.rule("user@example.test", "250 2.1.5 OK")],
+    }
+}
+
+test "STARTTLS shows up as an EHLO keyword in any case" {
+    assert offers_starttls(reply_of("250-mx.example hello\r\n250-STARTTLS\r\n250 8BITMIME\r\n"))
+    assert offers_starttls(reply_of("250-mx.example\r\n250 starttls\r\n"))
+    assert !offers_starttls(reply_of("250-mx.example hello\r\n250-SIZE 100\r\n250 8BITMIME\r\n"))
+    assert !offers_starttls(reply_of("250-mx.example\r\n250 STARTTLSX\r\n"))
+    assert !offers_starttls(reply_of("502 STARTTLS\r\n"))
 }
 
 test "multi-line replies split across reads" {
@@ -99,6 +126,8 @@ test "an accepted address with a rejected decoy is not catch-all, and DATA is ne
         assert p.catch_all == .No
         assert p.host == "mx.example.test"
         assert p.reply is .Some(r) && r.summary() == "250 2.1.5 Recipient OK"
+        // The server didn't offer STARTTLS, so the probe went on in the clear and says so.
+        assert p.tls == .NotOffered
         assert seen == ["EHLO verifier.test", "MAIL FROM:<>", "RCPT TO:<user@example.test>", "RCPT TO:<decoy-123@example.test>", "QUIT"]
     }
 }
@@ -203,5 +232,75 @@ test "when every MX refuses the session the probe is blocked" {
         let (p, _) = probe_fake(email_verifier.testkit.SmtpScript { mail: "553 5.7.1 Sender rejected" }, 3000)?
         assert p.mailbox == .Blocked
         assert p.reply is .Some(r) && r.code == 553
+    }
+}
+
+test "STARTTLS when offered: TLS before MAIL FROM, then EHLO again" {
+    provide { std.sys.Host, std.tasks.Tasks = std.tasks.PoolTasks } {
+        let (p, seen) = probe_tls(starttls_script(), tls_opts(), "mx.example.test", 1)?
+        assert p.tls == .Encrypted
+        assert p.mailbox == .Accepted
+        assert p.catch_all == .No
+        // The fake server reads everything after SEEN_TLS through TLS, so MAIL FROM and both
+        // RCPT TOs went over the encrypted session.
+        assert seen == [
+            "EHLO verifier.test", "STARTTLS", email_verifier.testkit.SEEN_TLS, "EHLO verifier.test",
+            "MAIL FROM:<>", "RCPT TO:<user@example.test>", "RCPT TO:<decoy-123@example.test>", "QUIT",
+        ]
+        assert p.attempts.len() == 1
+    }
+}
+
+test "an untrusted certificate: reconnect and check in the clear, saying STARTTLS failed" {
+    provide { std.sys.Host, std.tasks.Tasks = std.tasks.PoolTasks } {
+        // No roots, so the test CA isn't trusted.
+        let o = Options { port: 0, helo: "verifier.test", timeout_ms: 3000 }
+        let (p, seen) = probe_tls(starttls_script(), o, "mx.example.test", 2)?
+        assert p.tls == .Failed
+        assert p.mailbox == .Accepted
+        assert p.attempts.len() == 2
+        assert p.attempts[0].outcome.starts_with("STARTTLS failed: certificate not trusted")
+        assert p.attempts[0].outcome.ends_with("; retrying without TLS")
+        assert p.attempts[1].outcome == "RCPT TO: 250 2.1.5 OK"
+        assert seen == [
+            "EHLO verifier.test", "STARTTLS", email_verifier.testkit.SEEN_TLS_FAILED,
+            "EHLO verifier.test", "MAIL FROM:<>", "RCPT TO:<user@example.test>", "RCPT TO:<decoy-123@example.test>", "QUIT",
+        ]
+    }
+}
+
+test "a certificate for another name fails STARTTLS too" {
+    provide { std.sys.Host, std.tasks.Tasks = std.tasks.PoolTasks } {
+        // The test CA is trusted, but its certificate names mx.example.test, not this host.
+        let (p, seen) = probe_tls(starttls_script(), tls_opts(), "mx2.example.test", 2)?
+        assert p.tls == .Failed
+        assert p.mailbox == .Accepted
+        assert p.attempts[0].outcome.starts_with("STARTTLS failed: certificate not trusted")
+        assert seen.contains(email_verifier.testkit.SEEN_TLS_FAILED)
+        assert !seen.contains(email_verifier.testkit.SEEN_TLS)
+    }
+}
+
+test "a refused STARTTLS goes on in the clear on the same connection" {
+    provide { std.sys.Host, std.tasks.Tasks = std.tasks.PoolTasks } {
+        let script = starttls_script()
+        script.starttls = "454 4.7.0 TLS not available due to temporary reason"
+        let (p, seen) = probe_tls(script, tls_opts(), "mx.example.test", 1)?
+        assert p.tls == .Refused
+        assert p.mailbox == .Accepted
+        assert seen == ["EHLO verifier.test", "STARTTLS", "MAIL FROM:<>", "RCPT TO:<user@example.test>", "RCPT TO:<decoy-123@example.test>", "QUIT"]
+    }
+}
+
+test "replies sent in the clear after the STARTTLS 220 aren't trusted" {
+    provide { std.sys.Host, std.tasks.Tasks = std.tasks.PoolTasks } {
+        // A man in the middle could append these to be read as if they came over TLS.
+        let script = starttls_script()
+        script.starttls = "220 2.0.0 Ready to start TLS\r\n250 2.1.5 injected"
+        let (p, seen) = probe_tls(script, tls_opts(), "mx.example.test", 2)?
+        assert p.tls == .Failed
+        assert p.attempts[0].outcome == "STARTTLS failed: the server sent more after its STARTTLS reply; retrying without TLS"
+        assert !seen.contains(email_verifier.testkit.SEEN_TLS)
+        assert p.mailbox == .Accepted
     }
 }

@@ -23,7 +23,7 @@ priv struct Run {
 
 /// Checks `address` against the fake nameserver serving `zone` and a fake SMTP server running
 /// `script`. With `smtp_port_override`, the probe uses that port instead of the fake server's.
-priv fn run(zone: email_verifier.testkit.Zone, script: email_verifier.testkit.SmtpScript, address: str, probe_smtp: bool, smtp_port_override: Option<u16>) -> Run needs { std.sys.Net, std.sys.Poll, std.sys.Random, std.tasks.Tasks } fails { std.sys.IoError } {
+priv fn run(zone: email_verifier.testkit.Zone, script: email_verifier.testkit.SmtpScript, address: str, probe_smtp: bool, smtp_port_override: Option<u16>) -> Run needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, std.tasks.Tasks } fails { std.sys.IoError } {
     let (dns_raw, dns_port) = email_verifier.testkit.udp_bind_local()?
     let (smtp_raw, smtp_port) = email_verifier.testkit.tcp_listen_local(0)?
     scope {
@@ -31,7 +31,7 @@ priv fn run(zone: email_verifier.testkit.Zone, script: email_verifier.testkit.Sm
         let smtp = fork { email_verifier.testkit.serve_smtp_once(smtp_raw, script) }
         let opts = Options {
             dns: email_verifier.resolver.Options { server: std.sys.SocketAddr.localhost(dns_port), timeout_ms: 2000, attempts: 1 },
-            smtp: email_verifier.smtp.Options { port: smtp_port_override ?? smtp_port, helo: "verifier.test", timeout_ms: 2000 },
+            smtp: email_verifier.smtp.Options { port: smtp_port_override ?? smtp_port, helo: "verifier.test", timeout_ms: 2000, roots: email_verifier.testkit.test_roots() },
             probe_smtp,
         }
         let report = check(opts, address, "decoy-abc")
@@ -72,7 +72,21 @@ test "an accepted mailbox on a domain that rejects random addresses is deliverab
         assert rep.smtp.server == "mx.example.test"
         assert rep.smtp.code == .Some(250)
         assert rep.smtp.enhanced_code == "2.1.5"
+        assert rep.smtp.tls == "not_offered"
         assert r.smtp_seen == ["EHLO verifier.test", "MAIL FROM:<>", "RCPT TO:<User@example.test>", "RCPT TO:<decoy-abc@example.test>", "QUIT"]
+    }
+}
+
+test "a server that offers STARTTLS is probed over TLS, checked against its MX name" {
+    provide { std.sys.Host, std.tasks.Tasks = std.tasks.PoolTasks } {
+        let script = accept_user()
+        script.ehlo = email_verifier.testkit.EHLO_STARTTLS
+        script.starttls = "220 2.0.0 Ready to start TLS"
+        let r = run(example_zone(), script, "user@example.test", true, .None)?
+        assert r.report.verdict == "deliverable"
+        assert r.report.smtp.tls == "encrypted"
+        assert r.smtp_seen.contains(email_verifier.testkit.SEEN_TLS)
+        assert std.json.encode(r.report).contains(r#""tls":"encrypted""#)
     }
 }
 
@@ -191,7 +205,7 @@ test "bad syntax stops before the network, and the JSON shape is stable" {
         let r = run(example_zone(), email_verifier.testkit.SmtpScript {}, "not-an-address", true, .None)?
         assert r.report.verdict == "undeliverable"
         assert r.smtp_seen.is_empty()
-        let want = r#"{"address":"not-an-address","verdict":"undeliverable","reason":"invalid syntax: the address has no @","syntax":{"valid":false,"local":"","domain":"","reason":"the address has no @"},"domain":{"status":"skipped","mx_source":"","mail_servers":[],"error":""},"disposable":{"disposable":false,"matched":""},"smtp":{"mailbox":"skipped","catch_all":"not_checked","server":"","code":null,"enhanced_code":"","reply":"","attempts":[]}}"#
+        let want = r#"{"address":"not-an-address","verdict":"undeliverable","reason":"invalid syntax: the address has no @","syntax":{"valid":false,"local":"","domain":"","reason":"the address has no @"},"domain":{"status":"skipped","mx_source":"","mail_servers":[],"error":""},"disposable":{"disposable":false,"matched":""},"smtp":{"mailbox":"skipped","catch_all":"not_checked","tls":"not_checked","server":"","code":null,"enhanced_code":"","reply":"","attempts":[]}}"#
         assert std.json.encode(r.report) == want
     }
 }
