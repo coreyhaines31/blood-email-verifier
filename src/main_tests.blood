@@ -16,7 +16,7 @@ test "defaults" {
     assert cli.probe_smtp
     assert cli.catch_all
     assert cli.dns_server is .None
-    assert cli.helo == "localhost"
+    assert cli.helo is .None
     assert cli.mail_from == ""
     assert cli.smtp_port == 25
     assert cli.timeout_secs == 10
@@ -31,7 +31,7 @@ test "options take values separately or after =, in any order" {
     assert !cli.catch_all
     assert cli.addresses == ["a@example.com", "b@example.com"]
     assert cli.dns_server is .Some(s) && s.text() == "127.0.0.1:5353"
-    assert cli.helo == "mail.example.org"
+    assert cli.helo == .Some("mail.example.org")
     assert cli.mail_from == "Probe@example.org"
     assert cli.smtp_port == 2525
     assert cli.timeout_secs == 3
@@ -61,6 +61,25 @@ test "EHLO and MAIL FROM values can't smuggle SMTP commands" {
     assert usage_of(["--helo", "x\r\nRCPT TO:<a@b.c>"]) == "--helo needs a host name like mail.example.com"
     assert usage_of(["--helo", "two words"]) == "--helo needs a host name like mail.example.com"
     assert usage_of(["--from", "a\r\nDATA@example.com"]).starts_with("--from isn't a valid address")
+}
+
+priv fn helo_for(hostname: str) -> str needs { std.sys.Env, std.sys.Env.TestControl } {
+    std.sys.Env.Test.set_hostname(hostname)
+    default_helo()
+}
+
+test "the default EHLO name is the machine's FQDN, never localhost" {
+    provide { std.sys.Env.Test } {
+        assert helo_for("Build-1.Example.ORG") == "build-1.example.org"
+        assert helo_for("localhost") == DEFAULT_HELO
+        assert helo_for("localhost.localdomain") == DEFAULT_HELO
+        // A bare name isn't fully qualified, so servers would distrust it.
+        assert helo_for("buildbox") == DEFAULT_HELO
+        assert helo_for("") == DEFAULT_HELO
+        assert helo_for("bad name.example.org") == DEFAULT_HELO
+        assert helo_for("trailing.dot.") == DEFAULT_HELO
+    }
+    assert DEFAULT_HELO == "verifier.local"
 }
 
 test "exit status: 0 all deliverable, 1 any undeliverable, else 2" {

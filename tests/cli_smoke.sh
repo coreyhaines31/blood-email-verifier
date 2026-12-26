@@ -28,6 +28,7 @@ check() {
 dead_dns=127.0.0.1:9
 
 check "help" 0 "Usage: email-verifier [options] ADDRESS..." -- --help
+check "help names the default EHLO name" 0 "else verifier.local" -- --help
 check "version names the bundled list" 0 "disposable domains bundled" -- --version
 check "no addresses is a usage error" 64 "give at least one address" -- --json
 check "unknown option is a usage error" 64 "unknown option --frobnicate" -- --frobnicate a@example.com

@@ -3,6 +3,10 @@ namespace email_verifier
 
 pub const VERSION: str = "0.1.0"
 
+/// The EHLO name when `--helo` isn't given and the machine's hostname isn't a fully qualified
+/// name. `.local` is reserved for local networks (RFC 6762), so it never names someone's domain.
+pub const DEFAULT_HELO: str = "verifier.local"
+
 pub const HELP: str = """
     email-verifier: check whether email addresses can receive mail
 
@@ -18,7 +22,8 @@ pub const HELP: str = """
       --no-smtp           Skip the SMTP probe: syntax, DNS and disposable checks only
       --no-catch-all      Skip the random-address catch-all check
       --dns-server IP     Nameserver to ask, as IP or IP:PORT (default: /etc/resolv.conf)
-      --helo NAME         Name to give in EHLO (default: localhost). Use a host name you control.
+      --helo NAME         Name to give in EHLO (default: this machine's hostname when it's a
+                          fully qualified name, else verifier.local). Use a host name you control.
       --from ADDRESS      MAIL FROM address (default: the null sender <>)
       --smtp-port PORT    SMTP port to probe (default: 25)
       --timeout SECONDS   Time limit for each network step (default: 10)
@@ -36,7 +41,8 @@ pub struct Cli {
     pub probe_smtp: bool = true,
     pub catch_all: bool = true,
     pub dns_server: Option<std.sys.SocketAddr> = .None,
-    pub helo: str = "localhost",
+    /// The `--helo` value, or `.None` for `default_helo()`.
+    pub helo: Option<str> = .None,
     pub mail_from: str = "",
     pub smtp_port: u16 = 25,
     pub timeout_secs: u64 = 10,
@@ -103,7 +109,7 @@ priv fn set_value(mut cli: Cli, name: str, value: str) fails { Usage } {
         cli.dns_server = .Some(parse_server(value)?)
     } else if name == "--helo" {
         if !is_host_name(value) { fail Usage { message: "--helo needs a host name like mail.example.com" } }
-        cli.helo = value.clone()
+        cli.helo = .Some(value.clone())
     } else if name == "--from" {
         if !value.is_empty() {
             let p = email_verifier.address.parse(value) catch {
@@ -131,6 +137,15 @@ priv fn parse_server(value: str) -> std.sys.SocketAddr fails { Usage } {
     std.sys.SocketAddr.from_ip(ip, 53)
 }
 
+/// The name to give in EHLO when `--helo` isn't given: the machine's hostname when it's a fully
+/// qualified name other than localhost, else `DEFAULT_HELO`.
+pub fn default_helo() -> str needs { std.sys.Env } {
+    let host = std.text.ascii_lower_str((std.sys.Env.hostname() ?? "").trim())
+    let fqdn = is_host_name(host) && host.contains(".") && !host.starts_with(".") && !host.ends_with(".")
+    if !fqdn || host == "localhost" || host.starts_with("localhost.") { return DEFAULT_HELO }
+    host
+}
+
 /// Letters, digits, hyphens and dots only, so the value can't break an SMTP command line.
 priv fn is_host_name(s: str) -> bool {
     if s.is_empty() || s.len() > 253 { return false }
@@ -154,7 +169,7 @@ pub fn exit_status(verdicts: [str]) -> u8 {
 }
 
 /// Runs the command with `args` (without the program name) and returns its exit status.
-pub fn run(args: [str]) -> u8 needs { std.sys.Stdio, std.sys.Fs, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.TlsRoots } {
+pub fn run(args: [str]) -> u8 needs { std.sys.Stdio, std.sys.Fs, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.Env, std.sys.TlsRoots } {
     let cli = parse_args(args) catch {
         Usage { message } => {
             std.sys.Stdio.eprintln("email-verifier: $message")
@@ -190,7 +205,7 @@ pub fn run(args: [str]) -> u8 needs { std.sys.Stdio, std.sys.Fs, std.sys.Net, st
         dns: email_verifier.resolver.Options { server, timeout_ms: std.num.min(timeout_ms, 5000) },
         smtp: email_verifier.smtp.Options {
             port: cli.smtp_port,
-            helo: cli.helo.clone(),
+            helo: cli.helo ?? default_helo(),
             mail_from: cli.mail_from.clone(),
             timeout_ms,
             check_catch_all: cli.catch_all,
