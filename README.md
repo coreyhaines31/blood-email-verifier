@@ -1,2 +1,130 @@
 # blood-email-verifier
-Open-source email verification engine written in Blood
+
+An open-source email verification engine written in [Blood](https://github.com/anomalyco/blood). It is one small binary, `email-verifier`, that checks an address on your own machine:
+
+- **Syntax**: RFC 5321/5322 dot-atom addresses, with length limits.
+- **Domain**: whether the domain exists.
+- **Mail servers**: MX records, the domain's own address when it has no MX (RFC 5321 §5.1), and null MX (RFC 7505).
+- **Disposable domains**: matches against a bundled list of 12,730 disposable-email domains.
+- **Mailbox**: an SMTP `RCPT TO` probe that asks the domain's mail server whether it accepts the address. It **never sends a message**.
+
+It prints a readable report or JSON. There are no accounts, no hosted service, no paid APIs, no analytics and no tracking. The only network traffic goes to your nameserver and to the domain's own mail servers.
+
+> [!WARNING]
+> **Blood is pre-alpha** and changes a lot, with no backward compatibility before 1.0. This project pins Blood **0.0.23** and may need changes to build on later versions. Treat this verifier as a v1 tool, not production infrastructure.
+
+## Build
+
+You need the Blood toolchain and Clang 16 or newer, on macOS 15+ (Apple Silicon) or Linux (x86-64 or arm64).
+
+```sh
+# Install Blood (see https://github.com/anomalyco/blood#get-started)
+curl -fsSLO https://github.com/anomalyco/blood/raw/HEAD/tools/install/install.sh && sh install.sh
+export PATH="$HOME/.blood/bin:$PATH"
+blood toolchain install 0.0.23   # the version package.blood pins
+
+# Build the binary
+git clone https://github.com/coreyhaines31/blood-email-verifier
+cd blood-email-verifier
+blood build email_verifier.main -o email-verifier
+```
+
+## Run
+
+```sh
+./email-verifier someone@example.org
+./email-verifier --json someone@example.org other@example.net
+./email-verifier --no-smtp someone@example.org   # syntax, DNS and disposable checks only
+```
+
+A typical report:
+
+```text
+no-such-user-7f3a9c@gmail.com
+  verdict      UNDELIVERABLE
+  reason       the mail server rejected the address (550 5.1.1 The email account that you tried to reach does not exist. ...)
+  syntax       valid
+  domain       exists; mail servers from MX records
+  mail servers 5 gmail-smtp-in.l.google.com  173.194.43.27, 2607:f8b0:400e:c0c::1b
+               10 alt1.gmail-smtp-in.l.google.com  142.250.101.26, 2607:f8b0:4023:c06::1b
+               ...
+  disposable   no
+  mailbox      rejected by gmail-smtp-in.l.google.com: 550 5.1.1 The email account that you tried to reach does not exist. ...
+  catch-all    not checked
+  attempts     gmail-smtp-in.l.google.com (173.194.43.27:25): RCPT TO: 550 5.1.1 ...
+```
+
+With `--json`, one address prints one object and several print an array. Each object has `address`, `verdict` and `reason`, plus `syntax`, `domain` (with `mail_servers`), `disposable` and `smtp` (with `mailbox`, `catch_all`, the deciding `reply`, and every connection `attempt`).
+
+### Options
+
+| Option | Meaning |
+|---|---|
+| `--json` | Print JSON instead of text |
+| `--no-smtp` | Skip the SMTP probe |
+| `--no-catch-all` | Skip the random-address catch-all check |
+| `--dns-server IP[:PORT]` | Nameserver to ask. Default: the first IPv4 `nameserver` in `/etc/resolv.conf` |
+| `--helo NAME` | Name to give in `EHLO`. Default: `localhost`. Many servers distrust that, so use a host name you control |
+| `--from ADDRESS` | `MAIL FROM` address. Default: the null sender `<>` |
+| `--smtp-port PORT` | Default: 25 |
+| `--timeout SECONDS` | Limit for each network step. Default: 10 |
+
+### Verdicts and exit status
+
+| Verdict | When |
+|---|---|
+| `deliverable` | The mail server accepted the address and rejected a random address at the same domain |
+| `undeliverable` | Bad syntax, no such domain, null MX, no mail servers, or the server rejected the mailbox |
+| `risky` | The domain is on the disposable list and nothing made it undeliverable |
+| `unknown` | Anything the verifier can't confirm, below |
+
+`unknown` covers a **catch-all** domain (the server also accepted the random address, so its yes means nothing), **greylisting** and other temporary failures (try again in a few minutes), policy blocks such as `5.7.1`, timeouts, unreachable servers, DNS failures, and `--no-smtp`. The verifier reports what the server said and never upgrades a guess to `deliverable`.
+
+The exit status is 0 when every address is deliverable, 1 when any is undeliverable, 2 otherwise, and 64 for a usage error.
+
+## How the SMTP probe behaves
+
+For each MX host in preference order (up to 3 hosts, 2 addresses each), the probe connects, reads the greeting, and sends `EHLO` (falling back to `HELO`), `MAIL FROM`, `RCPT TO:<address>` and, if that's accepted, `RCPT TO:<verify-probe-random@domain>` for the catch-all check. It ends with `QUIT`. It never sends `DATA`, so no message can be delivered.
+
+Some things to know before you run it at volume:
+
+- **Many networks block outbound port 25**, including most home ISPs and many cloud providers. You'll see `unreachable` with `connection refused` or a timeout in `attempts`.
+- **Mail providers rate-limit and blocklist probing IPs.** Probe slowly, set `--helo` to a name with matching forward and reverse DNS, and only check addresses you have a reason to check.
+- **Some providers accept every `RCPT` and bounce later**, and some always say yes or always refuse probes. Those come out `unknown` or `blocked`, by design.
+
+## Tests
+
+```sh
+blood test                           # unit and end-to-end tests
+blood build email_verifier.main -o email-verifier && sh tests/cli_smoke.sh ./email-verifier
+```
+
+The tests never touch the internet and never send mail. End-to-end tests start a fake nameserver (UDP, plus TCP for truncated answers) and a scripted fake SMTP server on loopback in forked tasks, then run the real resolver and probe against them. They cover accepted, rejected, catch-all, greylisted, refused, silent, garbled and unreachable servers, MX fallback, NXDOMAIN, null MX, implicit MX, SERVFAIL and timeouts. The fake SMTP server records every command, and the tests check that `DATA` never appears.
+
+## Limitations in v1
+
+- Quoted local parts (`"john doe"@example.com`), IP-literal domains and internationalized (non-ASCII) addresses are refused as unsupported.
+- No STARTTLS. `RCPT` probing doesn't need it, but a server that requires TLS before `MAIL FROM` comes out `blocked`.
+- Only IPv4 nameservers are read from `/etc/resolv.conf`; pass `--dns-server` otherwise. DNS replies aren't DNSSEC-validated.
+- Addresses are checked one after another, not in parallel.
+
+## The disposable-domain list
+
+`data/disposable_domains.txt` is the CC0 list from [disposable-email-domains](https://github.com/disposable-email-domains/disposable-email-domains), pinned to a commit in [`data/README.md`](data/README.md). `sh tools/gen_disposable.sh` compiles it into `src/disposable_list.blood`, so the binary needs no data files. A domain matches when it or a parent domain is listed (`x.mailinator.com` matches `mailinator.com`).
+
+## Layout
+
+| Path | What it does |
+|---|---|
+| `src/address.blood` | Syntax checks |
+| `src/disposable.blood` | Disposable-domain matching (list in `src/disposable_list.blood`) |
+| `src/dns.blood` | DNS wire format |
+| `src/resolver.blood` | UDP/TCP stub resolver and mail routing |
+| `src/smtp.blood` | SMTP reply parser and RCPT probe |
+| `src/verify.blood` | Runs the checks, decides the verdict, builds the report |
+| `src/render.blood`, `src/main.blood` | Text output and the command line |
+| `src/testkit/` | Fake nameserver and fake SMTP server for tests |
+
+## License
+
+MIT. See [LICENSE](LICENSE). The bundled disposable-domain list is CC0 1.0.
