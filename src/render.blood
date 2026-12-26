@@ -1,0 +1,87 @@
+/// The readable text form of a report. The JSON form is `std.json.encode` of the report.
+namespace email_verifier.render
+
+/// A report as indented lines under the address, ending with a newline.
+pub fn text(r: view email_verifier.verify.Report) -> str {
+    let s = "${r.address}\n"
+    row(mut s, "verdict", std.text.ascii_upper_str(r.verdict))
+    row(mut s, "reason", r.reason)
+    row(mut s, "syntax", if r.syntax.valid { "valid" } else { "invalid: ${r.syntax.reason}" })
+    row(mut s, "domain", domain_line(r.domain))
+    if r.domain.mail_servers.len() > 0 {
+        let servers: Vec<str> = []
+        for m in r.domain.mail_servers.view_of() {
+            let addrs = if m.addresses.is_empty() { "" } else { "  ${std.text.join(m.addresses, ", ")}" }
+            servers.push("${m.preference} ${m.host}$addrs")
+        }
+        rows(mut s, "mail servers", servers)
+    }
+    let disposable = if r.disposable.disposable { "yes (matches ${r.disposable.matched})" } else { "no" }
+    row(mut s, "disposable", disposable)
+    row(mut s, "mailbox", mailbox_line(r.smtp))
+    row(mut s, "catch-all", catch_all_line(r.smtp.catch_all))
+    if r.smtp.attempts.len() > 0 {
+        let lines: Vec<str> = []
+        for a in r.smtp.attempts.view_of() {
+            let at = if a.ip.is_empty() { a.host.clone() } else { "${a.host} (${a.ip})" }
+            lines.push("$at: ${a.outcome}")
+        }
+        rows(mut s, "attempts", lines)
+    }
+    s
+}
+
+priv fn domain_line(d: view email_verifier.verify.DomainReport) -> str {
+    let base = if d.status == "ok" {
+        if d.mx_source == "implicit" {
+            "exists; no MX records, so its own address takes mail"
+        } else {
+            "exists; mail servers from MX records"
+        }
+    } else if d.status == "not_found" {
+        "doesn't exist (NXDOMAIN)"
+    } else if d.status == "null_mx" {
+        "accepts no mail (null MX)"
+    } else if d.status == "no_mail_servers" {
+        "exists but has no mail servers"
+    } else if d.status == "dns_error" {
+        "lookup failed"
+    } else {
+        "not checked"
+    }
+    if d.error.is_empty() { base } else { "$base (${d.error})" }
+}
+
+priv fn mailbox_line(m: view email_verifier.verify.SmtpReport) -> str {
+    if m.mailbox == "skipped" { return "not checked" }
+    let state = m.mailbox.replace("_", " ")
+    if m.reply.is_empty() { return state }
+    if m.server.is_empty() { return "$state: ${m.reply}" }
+    "$state by ${m.server}: ${m.reply}"
+}
+
+priv fn catch_all_line(c: str) -> str {
+    if c == "yes" {
+        "yes (the server accepts any address)"
+    } else if c == "not_checked" {
+        "not checked"
+    } else {
+        c.clone()
+    }
+}
+
+priv fn row(mut s: str, label: str, value: str) {
+    s.push("  ${pad(label)} $value\n")
+}
+
+priv fn rows(mut s: str, label: str, values: Vec<str>) {
+    for i in 0..values.len() {
+        row(mut s, if i == 0 { label } else { "" }, values[i])
+    }
+}
+
+priv fn pad(label: str) -> str {
+    let out = label.clone()
+    while out.len() < 12 { out.push(" ") }
+    out
+}

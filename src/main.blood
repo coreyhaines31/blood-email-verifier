@@ -1,5 +1,224 @@
+/// The `email-verifier` command.
 namespace email_verifier
 
+pub const VERSION: str = "0.1.0"
+
+pub const HELP: str = """
+    email-verifier: check whether email addresses can receive mail
+
+    Usage: email-verifier [options] ADDRESS...
+
+    Checks each address's syntax, its domain and mail servers (MX), whether the domain
+    is a known disposable-email domain, and whether its mail server accepts the mailbox
+    (an SMTP RCPT TO probe that never sends a message).
+
+    Options:
+      --json              Print JSON instead of text (an object, or an array for several addresses)
+      --no-smtp           Skip the SMTP probe: syntax, DNS and disposable checks only
+      --no-catch-all      Skip the random-address catch-all check
+      --dns-server IP     Nameserver to ask, as IP or IP:PORT (default: /etc/resolv.conf)
+      --helo NAME         Name to give in EHLO (default: localhost). Use a host name you control.
+      --from ADDRESS      MAIL FROM address (default: the null sender <>)
+      --smtp-port PORT    SMTP port to probe (default: 25)
+      --timeout SECONDS   Time limit for each network step (default: 10)
+      -h, --help          Show this help
+      --version           Show the version
+
+    Exit status: 0 when every address is deliverable, 1 when any is undeliverable,
+    2 otherwise (risky or unknown), 64 for a usage error.
+    """
+
+/// What the command line asked for.
+pub struct Cli {
+    pub addresses: Vec<str> = [],
+    pub json: bool = false,
+    pub probe_smtp: bool = true,
+    pub catch_all: bool = true,
+    pub dns_server: Option<std.sys.SocketAddr> = .None,
+    pub helo: str = "localhost",
+    pub mail_from: str = "",
+    pub smtp_port: u16 = 25,
+    pub timeout_secs: u64 = 10,
+    pub help: bool = false,
+    pub version: bool = false,
+}
+
+/// A command line that can't be run, and why.
+@derive(Show)
+pub struct Usage {
+    pub message: str,
+}
+
+/// Reads options and addresses. Options take their value as the next argument or after `=`;
+/// `--` ends the options.
+pub fn parse_args(args: [str]) -> Cli fails { Usage } {
+    let cli = Cli {}
+    let i: u64 = 0
+    let options_done = false
+    while i < args.len() {
+        let arg = args[i].clone()
+        i += 1
+        if options_done || !arg.starts_with("-") || arg == "-" {
+            cli.addresses.push(arg)
+            continue
+        }
+        if arg == "--" {
+            options_done = true
+            continue
+        }
+        let (name, inline): (str, Option<str>) = match try arg.split_once("=") {
+            .Ok(p) => (p.before.clone(), .Some(p.after.clone())),
+            .Err(_) => (arg.clone(), .None),
+        }
+        if name == "-h" || name == "--help" {
+            cli.help = true
+        } else if name == "--version" {
+            cli.version = true
+        } else if name == "--json" {
+            cli.json = true
+        } else if name == "--no-smtp" {
+            cli.probe_smtp = false
+        } else if name == "--no-catch-all" {
+            cli.catch_all = false
+        } else if name == "--dns-server" || name == "--helo" || name == "--from" || name == "--smtp-port" || name == "--timeout" {
+            let value = match inline {
+                .Some(v) => v,
+                .None => {
+                    if i >= args.len() { fail Usage { message: "$name needs a value" } }
+                    i += 1
+                    args[i - 1].clone()
+                },
+            }
+            set_value(mut cli, name, value)?
+        } else {
+            fail Usage { message: "unknown option $name" }
+        }
+    }
+    cli
+}
+
+priv fn set_value(mut cli: Cli, name: str, value: str) fails { Usage } {
+    if name == "--dns-server" {
+        cli.dns_server = .Some(parse_server(value)?)
+    } else if name == "--helo" {
+        if !is_host_name(value) { fail Usage { message: "--helo needs a host name like mail.example.com" } }
+        cli.helo = value.clone()
+    } else if name == "--from" {
+        if !value.is_empty() {
+            let p = email_verifier.address.parse(value) catch {
+                p => fail Usage { message: "--from isn't a valid address: ${p.describe()}" },
+            }
+            cli.mail_from = "${p.local}@${p.domain}"
+        }
+    } else if name == "--smtp-port" {
+        let n = std.num.parse_u64(value) ?? 0
+        if n == 0 || n > 65535 { fail Usage { message: "--smtp-port needs a number from 1 to 65535" } }
+        cli.smtp_port = n.to_u16()
+    } else if name == "--timeout" {
+        let n = std.num.parse_u64(value) ?? 0
+        if n == 0 || n > 300 { fail Usage { message: "--timeout needs a number of seconds from 1 to 300" } }
+        cli.timeout_secs = n
+    }
+}
+
+priv fn parse_server(value: str) -> std.sys.SocketAddr fails { Usage } {
+    let with_port = try std.sys.SocketAddr.parse(value)
+    if with_port is .Ok(addr) { return addr }
+    let ip = std.sys.IpAddr.parse(value) catch {
+        std.Malformed { .. } => fail Usage { message: "--dns-server needs an IP address, like 1.1.1.1 or 127.0.0.1:5353" },
+    }
+    std.sys.SocketAddr.from_ip(ip, 53)
+}
+
+/// Letters, digits, hyphens and dots only, so the value can't break an SMTP command line.
+priv fn is_host_name(s: str) -> bool {
+    if s.is_empty() || s.len() > 253 { return false }
+    for i in 0..s.len() {
+        let c = s.byte(i)
+        let ok = (c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z') || (c >= '0' && c <= '9') || c == '-' || c == '.'
+        if !ok { return false }
+    }
+    true
+}
+
+/// The exit status for a set of verdicts.
+pub fn exit_status(verdicts: [str]) -> u8 {
+    let any_undeliverable = false
+    let all_deliverable = true
+    for v in verdicts {
+        if v == "undeliverable" { any_undeliverable = true }
+        if v != "deliverable" { all_deliverable = false }
+    }
+    if any_undeliverable { 1 } else if all_deliverable { 0 } else { 2 }
+}
+
+/// Runs the command with `args` (without the program name) and returns its exit status.
+pub fn run(args: [str]) -> u8 needs { std.sys.Stdio, std.sys.Fs, std.sys.Net, std.sys.Poll, std.sys.Random } {
+    let cli = parse_args(args) catch {
+        Usage { message } => {
+            std.sys.Stdio.eprintln("email-verifier: $message")
+            std.sys.Stdio.eprintln("Run 'email-verifier --help' for usage.")
+            return 64
+        },
+    }
+    if cli.help {
+        out(HELP)
+        return 0
+    }
+    if cli.version {
+        out("email-verifier $VERSION (${email_verifier.disposable.count()} disposable domains bundled)\n")
+        return 0
+    }
+    if cli.addresses.is_empty() {
+        std.sys.Stdio.eprintln("email-verifier: give at least one address")
+        std.sys.Stdio.eprintln("Run 'email-verifier --help' for usage.")
+        return 64
+    }
+    let found: Option<std.sys.SocketAddr> = match cli.dns_server {
+        .Some(s) => .Some(s),
+        .None => email_verifier.resolver.system_nameserver(),
+    }
+    let .Some(server) = found else {
+        std.sys.Stdio.eprintln("email-verifier: no IPv4 nameserver in /etc/resolv.conf; pass --dns-server")
+        return 64
+    }
+    let timeout_ms = cli.timeout_secs * 1000
+    let opts = email_verifier.verify.Options {
+        dns: email_verifier.resolver.Options { server, timeout_ms: std.num.min(timeout_ms, 5000) },
+        smtp: email_verifier.smtp.Options {
+            port: cli.smtp_port,
+            helo: cli.helo.clone(),
+            mail_from: cli.mail_from.clone(),
+            timeout_ms,
+            check_catch_all: cli.catch_all,
+        },
+        probe_smtp: cli.probe_smtp,
+    }
+    let reports: Vec<email_verifier.verify.Report> = []
+    let verdicts: Vec<str> = []
+    for a in cli.addresses.view_of() {
+        let report = email_verifier.verify.check(opts, a, email_verifier.verify.random_decoy())
+        verdicts.push(report.verdict.clone())
+        if !cli.json {
+            if reports.len() > 0 { out("\n") }
+            out(email_verifier.render.text(report))
+        }
+        reports.push(report)
+    }
+    if cli.json {
+        let encoded = if reports.len() == 1 { std.json.encode(reports[0]) } else { std.json.encode(reports) }
+        let pretty = std.json.format_pretty(encoded) ?? encoded
+        out("$pretty\n")
+    }
+    exit_status(verdicts)
+}
+
 pub fn main() -> u8 {
-    0
+    provide { std.sys.Host } {
+        run(std.os.args())
+    }
+}
+
+priv fn out(s: str) needs { std.sys.Stdio } {
+    std.sys.Stdio.write_out(std.bytes.of_str(s).view_of()) ?? ()
 }

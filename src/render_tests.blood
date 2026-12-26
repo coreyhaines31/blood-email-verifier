@@ -1,0 +1,61 @@
+namespace email_verifier.render
+
+priv fn sample() -> email_verifier.verify.Report {
+    email_verifier.verify.Report {
+        address: "user@example.test",
+        verdict: "unknown",
+        reason: "the domain accepts mail for any address (catch-all), so this mailbox can't be confirmed",
+        syntax: email_verifier.verify.SyntaxReport { valid: true, local: "user", domain: "example.test", reason: "" },
+        domain: email_verifier.verify.DomainReport {
+            status: "ok",
+            mx_source: "mx",
+            mail_servers: [
+                email_verifier.verify.MailServer { preference: 10, host: "mx1.example.test", addresses: ["192.0.2.1", "2001:db8::1"] },
+                email_verifier.verify.MailServer { preference: 20, host: "mx2.example.test", addresses: [] },
+            ],
+            error: "",
+        },
+        disposable: email_verifier.verify.DisposableReport { disposable: false, matched: "" },
+        smtp: email_verifier.verify.SmtpReport {
+            mailbox: "accepted",
+            catch_all: "yes",
+            server: "mx1.example.test",
+            code: .Some(250),
+            enhanced_code: "2.1.5",
+            reply: "250 2.1.5 OK",
+            attempts: [email_verifier.verify.AttemptReport { host: "mx1.example.test", ip: "192.0.2.1:25", outcome: "RCPT TO: 250 2.1.5 OK" }],
+        },
+    }
+}
+
+test "text output lists every check under the address" {
+    let want = """
+        user@example.test
+          verdict      UNKNOWN
+          reason       the domain accepts mail for any address (catch-all), so this mailbox can't be confirmed
+          syntax       valid
+          domain       exists; mail servers from MX records
+          mail servers 10 mx1.example.test  192.0.2.1, 2001:db8::1
+                       20 mx2.example.test
+          disposable   no
+          mailbox      accepted by mx1.example.test: 250 2.1.5 OK
+          catch-all    yes (the server accepts any address)
+          attempts     mx1.example.test (192.0.2.1:25): RCPT TO: 250 2.1.5 OK
+
+        """
+    assert text(sample()) == want
+}
+
+test "skipped checks read as not checked" {
+    let r = sample()
+    r.domain = email_verifier.verify.DomainReport { status: "skipped", mx_source: "", mail_servers: [], error: "" }
+    r.smtp.mailbox = "skipped"
+    r.smtp.catch_all = "not_checked"
+    r.smtp.attempts = []
+    let t = text(r)
+    assert t.contains("  domain       not checked\n")
+    assert t.contains("  mailbox      not checked\n")
+    assert t.contains("  catch-all    not checked\n")
+    assert !t.contains("mail servers")
+    assert !t.contains("attempts")
+}

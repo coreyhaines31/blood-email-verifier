@@ -1,0 +1,71 @@
+namespace email_verifier
+
+priv fn usage_of(args: Vec<str>) -> str {
+    try {
+        let _ = parse_args(args)?
+        ""
+    } catch {
+        Usage { message } => message.clone(),
+    }
+}
+
+test "defaults" {
+    let cli = parse_args(["a@example.com"])?
+    assert cli.addresses == ["a@example.com"]
+    assert !cli.json
+    assert cli.probe_smtp
+    assert cli.catch_all
+    assert cli.dns_server is .None
+    assert cli.helo == "localhost"
+    assert cli.mail_from == ""
+    assert cli.smtp_port == 25
+    assert cli.timeout_secs == 10
+}
+
+test "options take values separately or after =, in any order" {
+    let cli = parse_args([
+        "--json", "a@example.com", "--dns-server=127.0.0.1:5353", "--helo", "mail.example.org",
+        "--from=Probe@Example.ORG", "--smtp-port", "2525", "--timeout=3", "--no-catch-all", "b@example.com",
+    ])?
+    assert cli.json
+    assert !cli.catch_all
+    assert cli.addresses == ["a@example.com", "b@example.com"]
+    assert cli.dns_server is .Some(s) && s.text() == "127.0.0.1:5353"
+    assert cli.helo == "mail.example.org"
+    assert cli.mail_from == "Probe@example.org"
+    assert cli.smtp_port == 2525
+    assert cli.timeout_secs == 3
+}
+
+test "a bare nameserver IP gets port 53" {
+    let cli = parse_args(["--dns-server", "9.9.9.9", "x@example.com"])?
+    assert cli.dns_server is .Some(s) && s.text() == "9.9.9.9:53"
+}
+
+test "-- ends the options" {
+    let cli = parse_args(["--", "--json"])?
+    assert !cli.json
+    assert cli.addresses == ["--json"]
+}
+
+test "bad command lines say what is wrong" {
+    assert usage_of(["--bogus"]) == "unknown option --bogus"
+    assert usage_of(["--helo"]) == "--helo needs a value"
+    assert usage_of(["--smtp-port", "70000"]) == "--smtp-port needs a number from 1 to 65535"
+    assert usage_of(["--timeout", "0"]) == "--timeout needs a number of seconds from 1 to 300"
+    assert usage_of(["--dns-server", "dns.google"]).starts_with("--dns-server needs an IP address")
+    assert usage_of(["--from", "nope"]) == "--from isn't a valid address: the address has no @"
+}
+
+test "EHLO and MAIL FROM values can't smuggle SMTP commands" {
+    assert usage_of(["--helo", "x\r\nRCPT TO:<a@b.c>"]) == "--helo needs a host name like mail.example.com"
+    assert usage_of(["--helo", "two words"]) == "--helo needs a host name like mail.example.com"
+    assert usage_of(["--from", "a\r\nDATA@example.com"]).starts_with("--from isn't a valid address")
+}
+
+test "exit status: 0 all deliverable, 1 any undeliverable, else 2" {
+    assert exit_status(["deliverable", "deliverable"]) == 0
+    assert exit_status(["deliverable", "unknown", "undeliverable"]) == 1
+    assert exit_status(["deliverable", "risky"]) == 2
+    assert exit_status(["unknown"]) == 2
+}
